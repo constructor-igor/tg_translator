@@ -2,6 +2,7 @@
 session.session*
 *.db
 tmp/
+@experiments
 .venv/
 __pycache__/
 translator.log
