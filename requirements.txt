@@ -1,0 +1,8 @@
+telethon>=1.36
+cryptg
+hachoir
+google-genai>=1.0
+pydantic
+python-dotenv
+imageio-ffmpeg
+tzdata

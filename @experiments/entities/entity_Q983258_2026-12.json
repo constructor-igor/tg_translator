@@ -1,0 +1,18 @@
+{
+  "type": "entity_profile",
+  "entity_id": "Q983258",
+  "name": "Ицхак Герцог",
+  "kind": "person",
+  "month": "2026-12",
+  "source_message_id": 68115,
+  "original_mention": "יצחק הרצוג",
+  "published_html": "<b>Ицхак Герцог</b>\nПрезидент Государства Израиль\n<b>Род деятельности:</b> политик, юрист\n<b>Партия:</b> Авода\n<b>Семья:</b> Супруг(а): Михаль Герцог\n<a href=\"https://www.wikidata.org/wiki/Q983258\">Источник сведений: Wikidata</a>\n<a href=\"https://commons.wikimedia.org/wiki/File:Israeli_President_Isaac_Herzog_in_2024_(cropped).jpg\">Фото: Wikimedia Commons</a> (Лицензия: Public domain; автор: U.S. Department of State)\n\n<a href=\"https://t.me/amitsegal/68115\">Упоминание в исходном посте</a>",
+  "mention_index": 1,
+  "positivity_index": 50.0,
+  "source_url": "https://www.wikidata.org/wiki/Q983258",
+  "photo_page_url": "https://commons.wikimedia.org/wiki/File:Israeli_President_Isaac_Herzog_in_2024_(cropped).jpg",
+  "photo_license": "Public domain",
+  "photo_license_url": "",
+  "photo_credit": "U.S. Department of State",
+  "status": "published"
+}

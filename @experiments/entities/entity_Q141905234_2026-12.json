@@ -1,0 +1,18 @@
+{
+  "type": "entity_profile",
+  "entity_id": "Q141905234",
+  "name": "אליסף פרץ",
+  "kind": "person",
+  "month": "2026-12",
+  "source_message_id": 68095,
+  "original_mention": "אליסף פרץ",
+  "published_html": "<b>Элисьяф Перец</b>\nИзраильский педагог, общественный деятель и политик\n<b>Семья:</b> подтверждённые публичные сведения не найдены\n<a href=\"https://www.wikidata.org/wiki/Q141905234\">Источник сведений: Wikidata</a>\n<a href=\"https://commons.wikimedia.org/wiki/File:%D7%90%D7%9C%D7%99%D7%A1%D7%A3_%D7%A4%D7%A8%D7%A5.jpg\">Фото: Wikimedia Commons</a> (Лицензия: &lt;a href=&quot;https://creativecommons.org/licenses/by-sa/3.0&quot;&gt;CC BY-SA 3.0&lt;/a&gt;; автор: Yahav Trudler (יהב טרודלר))\n\n<a href=\"https://t.me/amitsegal/68095\">Упоминание в исходном посте</a>\n\n<b>Индекс упоминания:</b> 1 пост исходного канала за 2026-12.\n<b>Индекс позитива (оценка ИИ):</b> 50/100 (50 — нейтрально) по тексту исходного поста.",
+  "mention_index": 1,
+  "positivity_index": 50.0,
+  "source_url": "https://www.wikidata.org/wiki/Q141905234",
+  "photo_page_url": "https://commons.wikimedia.org/wiki/File:%D7%90%D7%9C%D7%99%D7%A1%D7%A3_%D7%A4%D7%A8%D7%A5.jpg",
+  "photo_license": "CC BY-SA 3.0",
+  "photo_license_url": "https://creativecommons.org/licenses/by-sa/3.0",
+  "photo_credit": "Yahav Trudler (יהב טרודלר)",
+  "status": "published"
+}

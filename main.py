@@ -1,0 +1,881 @@
+"""Авто-перевод постов Telegram-канала на русский (текст + видео с вшитыми субтитрами).
+
+Запуск:
+    python main.py                 # слушать новые посты и публиковать в TARGET_CHANNEL
+    python main.py --dry-run       # публиковать в «Избранное» (для проверки)
+    python main.py --backfill 3    # сразу обработать 3 последних поста, потом слушать
+"""
+import argparse
+import asyncio
+import html as htmlmod
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from datetime import datetime, time as datetime_time, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+from telethon import TelegramClient, events
+from telethon.tl.types import MessageMediaWebPage
+
+from entity_profiles import EntityProfile, EntityProfileSource, download_photo
+import video
+from gemini_ai import EntityMention, Gemini, Segment, clean_segments, to_srt
+
+BASE = Path(__file__).resolve().parent
+load_dotenv(BASE / ".env")           # свои секреты (необязательно)
+load_dotenv(BASE / "settings.env")   # настройки без секретов
+
+# Ключи, которых нет в .env, берём из config.json ModiinBot (там уже есть Telegram API и Gemini)
+MODIINBOT_CONFIG = Path(os.getenv("MODIINBOT_CONFIG", r"D:\ig\myprojects\github\ModiinBot\config.json"))
+if MODIINBOT_CONFIG.exists():
+    _cfg = json.loads(MODIINBOT_CONFIG.read_text(encoding="utf-8"))
+    for _name, _value in (("TG_API_ID", _cfg.get("telegram", {}).get("api_id")),
+                          ("TG_API_HASH", _cfg.get("telegram", {}).get("api_hash")),
+                          ("GEMINI_API_KEY", _cfg.get("AI", {}).get("gemini_api_key"))):
+        if _value and not os.getenv(_name):
+            os.environ[_name] = str(_value)
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+
+def env(name, default=None, required=False):
+    v = os.getenv(name, default)
+    if required and not v:
+        sys.exit(f"Не задан {name}: впиши в settings.env (или ключ в .env / ModiinBot config.json)")
+    return v
+
+
+API_ID = int(env("TG_API_ID", required=True))
+API_HASH = env("TG_API_HASH", required=True)
+SOURCE = env("SOURCE_CHANNEL", required=True)
+TARGET = env("TARGET_CHANNEL", "")
+GEMINI_KEY = env("GEMINI_API_KEY", required=True)
+GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
+EVENING_MODEL = env("EVENING_MODEL", "gemini-3.8-flash")  # слово и факт дня
+IMAGE_MODEL = env("IMAGE_MODEL", "gemini-3.8-flash")  # текст на картинках
+MAX_VIDEO_MIN = float(env("MAX_VIDEO_MINUTES", "10"))
+MAX_VIDEO_MB = float(env("MAX_VIDEO_MB", "1500"))
+LINK_TEXT = env("SOURCE_LINK_TEXT", "Оригинал")
+ERROR_CHAT = env("ERROR_CHAT", "me")
+TELEGRAM_POST_TEXT_LIMIT = 4096
+VIDEO_SUMMARY_TEXT_LIMIT = int(TELEGRAM_POST_TEXT_LIMIT * 0.75)
+REPORT_TIMEZONE = ZoneInfo("Asia/Jerusalem")
+REPORT_TOP_LIMIT = 10
+EVENING_POST_HOUR = int(env("EVENING_POST_HOUR", "22"))
+EVENING_MIN_POSTS = 5  # если за день постов меньше, вечерние посты не публикуются
+
+TMP = BASE / "tmp"
+TMP.mkdir(exist_ok=True)
+POSTS_DIR = BASE / "@experiments" / "posts"
+ENTITIES_DIR = BASE / "@experiments" / "entities"
+EVENING_DIR = BASE / "@experiments" / "evening"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout),
+              logging.FileHandler(BASE / "translator.log", encoding="utf-8")],
+)
+logging.getLogger("telethon").setLevel(logging.WARNING)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("translator")
+
+
+def tg_len(html_text: str) -> int:
+    """Длина видимого текста так, как её считает Telegram (UTF-16)."""
+    plain = htmlmod.unescape(re.sub(r"<[^>]+>", "", html_text))
+    return len(plain.encode("utf-16-le")) // 2
+
+
+def is_short_hebrew_post(html_text: str) -> bool:
+    plain = htmlmod.unescape(re.sub(r"<[^>]+>", "", html_text)).strip()
+    if not re.search(r"[\u05D0-\u05EA\u05F0-\u05F2]", plain):
+        return False
+    endings = re.findall(r"[.!?…׃][\"'”’»)\]]*(?=\s|$)", plain)
+    return max(len(endings), 1) <= 4
+
+
+def as_id(value: str):
+    return int(value) if re.fullmatch(r"-?\d+", value.strip()) else value.strip()
+
+
+def with_image_texts(post_text: str, image_texts: list[str]) -> str:
+    """Добавляет к посту перевод текста с картинок отдельным блоком-цитатой."""
+    blocks = []
+    for index, text in enumerate(image_texts, start=1):
+        title = "Текст на картинке" if len(image_texts) == 1 else f"Текст на картинке {index}"
+        blocks.append(f"🖼 <b>{title}:</b>\n<blockquote>{htmlmod.escape(text)}</blockquote>")
+    return "\n\n".join(([post_text] if post_text else []) + blocks)
+
+
+SIGNATURE_LINE = "──────────────"
+
+
+def channel_signature(channel) -> str:
+    """Линия + название канала со ссылкой: t.me/<username>, иначе TARGET_LINK из настроек."""
+    if channel is None:
+        return ""
+    title = htmlmod.escape(getattr(channel, "title", "") or "")
+    if not title:
+        return ""
+    username = getattr(channel, "username", None)
+    link = f"https://t.me/{username}" if username else env("TARGET_LINK", "")
+    name = f'<a href="{htmlmod.escape(link, quote=True)}">{title}</a>' if link else title
+    return f"{SIGNATURE_LINE}\n📢 {name}"
+
+
+def format_word_of_day(word, post_link: str) -> str:
+    e = htmlmod.escape
+    lines = [
+        "📖 <b>Слово дня из лексикона Сегала</b>",
+        "",
+        f"<b>{e(word.hebrew_with_nikud)}</b> — <i>{e(word.transliteration)}</i>",
+        f"Корень: <b>{e(word.root)}</b>",
+        "",
+        f"<b>Буквально:</b> {e(word.literal_meaning)}",
+        f"<b>В политике:</b> {e(word.political_meaning)}",
+        "",
+        e(word.explanation),
+        "",
+        "<b>У Сегала сегодня:</b>",
+        f"<i>{e(word.quote_hebrew)}</i>",
+        f'{e(word.quote_russian)} <a href="{e(post_link, quote=True)}">→ пост</a>',
+    ]
+    if word.same_root:
+        lines += ["", "<b>Слова с тем же корнем:</b>"]
+        lines += [
+            f"• {e(w.hebrew)} (<i>{e(w.transliteration)}</i>) — {e(w.russian)}"
+            for w in word.same_root[:4]
+        ]
+    return "\n".join(lines)
+
+
+def format_fact_of_day(fact, post_link: str) -> str:
+    e = htmlmod.escape
+    return "\n".join([
+        "💡 <b>Факт дня</b>",
+        "",
+        f"<b>{e(fact.title)}</b>",
+        "",
+        e(fact.fact),
+        "",
+        f"<b>Почему это важно:</b> {e(fact.why_it_matters)}",
+        "",
+        f'🔗 <a href="{e(post_link, quote=True)}">Пост Амита</a>',
+    ])
+
+
+def russian_post_word(count: int) -> str:
+    last_two = count % 100
+    last = count % 10
+    if 11 <= last_two <= 14:
+        return "постов"
+    if last == 1:
+        return "пост"
+    if 2 <= last <= 4:
+        return "поста"
+    return "постов"
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.db = sqlite3.connect(path)
+        self.db.execute("CREATE TABLE IF NOT EXISTS processed (msg_id INTEGER PRIMARY KEY, ts INTEGER)")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS entity_posts "
+            "(entity_id TEXT NOT NULL, month TEXT NOT NULL, message_id INTEGER NOT NULL, "
+            "PRIMARY KEY (entity_id, month))"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS entity_mentions "
+            "(entity_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, "
+            "message_id INTEGER NOT NULL, source_ts REAL NOT NULL, positivity REAL, source_link TEXT NOT NULL, "
+            "PRIMARY KEY (entity_id, message_id))"
+        )
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS entity_mentions_by_time "
+            "ON entity_mentions (kind, source_ts)"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS report_runs "
+            "(report_type TEXT NOT NULL, period_key TEXT NOT NULL, sent_ts REAL NOT NULL, "
+            "PRIMARY KEY (report_type, period_key))"
+        )
+        self.db.commit()
+
+    def seen(self, msg_id: int) -> bool:
+        return self.db.execute("SELECT 1 FROM processed WHERE msg_id=?", (msg_id,)).fetchone() is not None
+
+    def mark(self, ids):
+        self.db.executemany("INSERT OR IGNORE INTO processed VALUES (?, ?)",
+                            [(i, int(time.time())) for i in ids])
+        self.db.commit()
+
+    def max_id(self) -> int:
+        return self.db.execute("SELECT COALESCE(MAX(msg_id), 0) FROM processed").fetchone()[0]
+
+    def entity_posted(self, entity_id: str, month: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM entity_posts WHERE entity_id=? AND month=?", (entity_id, month)
+        ).fetchone() is not None
+
+    def mark_entity_posted(self, entity_id: str, month: str, message_id: int):
+        self.db.execute(
+            "INSERT OR IGNORE INTO entity_posts VALUES (?, ?, ?)", (entity_id, month, message_id)
+        )
+        self.db.commit()
+
+    def record_entity_mention(self, entity_id: str, name: str, kind: str, message_id: int,
+                              source_ts: float, positivity: float | None, source_link: str):
+        self.db.execute(
+            "INSERT OR IGNORE INTO entity_mentions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (entity_id, name, kind, message_id, source_ts, positivity, source_link),
+        )
+        self.db.commit()
+
+    def entity_mention_stats(self, start_ts: float, end_ts: float, limit: int):
+        return self.db.execute(
+            "SELECT e.entity_id, e.name, COUNT(*) AS mention_count, "
+            "AVG(e.positivity) AS positivity, COUNT(e.positivity) AS scored_count, "
+            "(SELECT latest.source_link FROM entity_mentions latest "
+            "WHERE latest.entity_id=e.entity_id AND latest.source_ts>=? AND latest.source_ts<? "
+            "ORDER BY latest.source_ts DESC LIMIT 1) "
+            "FROM entity_mentions e "
+            "WHERE e.kind='person' AND e.source_ts>=? AND e.source_ts<? "
+            "GROUP BY e.entity_id "
+            "ORDER BY mention_count DESC, e.name COLLATE NOCASE ASC LIMIT ?",
+            (start_ts, end_ts, start_ts, end_ts, limit),
+        ).fetchall()
+
+    def report_sent(self, report_type: str, period_key: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM report_runs WHERE report_type=? AND period_key=?",
+            (report_type, period_key),
+        ).fetchone() is not None
+
+    def mark_report_sent(self, report_type: str, period_key: str):
+        self.db.execute(
+            "INSERT OR IGNORE INTO report_runs VALUES (?, ?, ?)",
+            (report_type, period_key, int(time.time())),
+        )
+        self.db.commit()
+
+
+class Translator:
+    signature = ""  # линия + название канала внизу постов; задаётся в __init__
+    def __init__(self, client: TelegramClient, source, target, store: Store, channel=None):
+        self.client = client
+        self.source = source
+        self.target = target
+        self.store = store
+        self.signature = channel_signature(channel)
+        self.gemini = Gemini(GEMINI_KEY, GEMINI_MODEL, EVENING_MODEL, IMAGE_MODEL)
+        self.entity_profiles = EntityProfileSource()
+        self.queue: asyncio.Queue[list] = asyncio.Queue()
+
+    # ---------- ссылки ----------
+    def original_link(self, msg_id: int) -> str:
+        uname = getattr(self.source, "username", None)
+        if uname:
+            return f"https://t.me/{uname}/{msg_id}"
+        return f"https://t.me/c/{self.source.id}/{msg_id}"
+
+    def footer(self, msg_id: int) -> str:
+        link = f'🔗 <a href="{self.original_link(msg_id)}">{htmlmod.escape(LINK_TEXT)}</a>'
+        return f"{link}\n{self.signature}" if self.signature else link
+
+    def signed(self, html: str) -> str:
+        return f"{html}\n\n{self.signature}" if self.signature else html
+
+    async def send_signed(self, html: str, reply_to=None):
+        """Отдельный пост (карточка, статистика, вечерние) с подписью канала внизу."""
+        await self.send_text(self.signed(html), html, self.signature or None, reply_to=reply_to)
+
+    def archive_post(self, msgs: list, original_html: str, translated: str | None = None,
+                     published_html: str | None = None):
+        first = msgs[0]
+        # Подпапка по дню публикации исходного поста (по израильскому времени).
+        post_date = getattr(first, "date", None) or datetime.now(timezone.utc)
+        day_dir = POSTS_DIR / post_date.astimezone(REPORT_TIMEZONE).date().isoformat()
+        day_dir.mkdir(parents=True, exist_ok=True)
+        original_text = htmlmod.unescape(re.sub(r"<[^>]+>", "", original_html))
+        translated_text = htmlmod.unescape(re.sub(r"<[^>]+>", "", translated or ""))
+        record = {
+            "message_ids": [m.id for m in msgs],
+            "source_link": self.original_link(first.id),
+            "original_text": original_text,
+            "original_html": original_html,
+            "translation_text": translated_text if translated is not None else None,
+            "translation_html": translated,
+            "published_html": published_html,
+        }
+        path = day_dir / f"{first.id}.json"
+        temporary_path = day_dir / f".{first.id}.json.tmp"
+        temporary_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path.replace(path)
+
+    def archive_entity_post(self, profile: EntityProfile, mention: EntityMention, month: str,
+                            message_id: int, published_html: str, mention_index: int,
+                            positivity_index: float | None, status: str):
+        ENTITIES_DIR.mkdir(parents=True, exist_ok=True)
+        record = {
+            "type": "entity_profile",
+            "entity_id": profile.qid,
+            "name": profile.name,
+            "kind": profile.kind,
+            "month": month,
+            "source_message_id": message_id,
+            "original_mention": mention.name,
+            "published_html": published_html,
+            "mention_index": mention_index,
+            "positivity_index": positivity_index,
+            "source_url": profile.source_url,
+            "photo_page_url": profile.photo_page_url,
+            "photo_license": profile.photo_license,
+            "photo_license_url": profile.photo_license_url,
+            "photo_credit": profile.photo_credit,
+            "status": status,
+        }
+        path = ENTITIES_DIR / f"entity_{profile.qid}_{month}.json"
+        temporary_path = ENTITIES_DIR / f".entity_{profile.qid}_{month}.json.tmp"
+        temporary_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path.replace(path)
+
+    async def publish_entity_posts(self, msgs: list, source_html: str):
+        if not source_html.strip():
+            return
+        first = msgs[0]
+        try:
+            mentions = await self.gemini.extract_entities(source_html)
+        except Exception as e:
+            log.exception("Не удалось найти упомянутых персон и организации в посте %s", first.id)
+            await self.notify(f"⚠️ Не удалось найти упомянутых персон/организации: "
+                              f"{self.original_link(first.id)}\n{e!s:.500}")
+            return
+
+        message_date = getattr(first, "date", None) or datetime.now(timezone.utc)
+        message_date = message_date.astimezone(REPORT_TIMEZONE)
+        month = message_date.strftime("%Y-%m")
+        profiles = []
+        seen_ids = set()
+        for mention in mentions:
+            try:
+                profile = await self.entity_profiles.lookup(mention)
+                if profile is None:
+                    log.info("Не удалось однозначно подтвердить публичную запись для %r", mention.name)
+                    continue
+                if profile.qid in seen_ids:
+                    continue
+                seen_ids.add(profile.qid)
+                profiles.append((mention, profile))
+            except Exception as e:
+                log.exception("Не удалось получить справку для %r", mention.name)
+                await self.notify(f"⚠️ Не удалось найти публичные данные для {mention.name}: "
+                                  f"{self.original_link(first.id)}\n{e!s:.500}")
+
+        if not profiles:
+            return
+        try:
+            sentiment_scores = await self.gemini.score_entity_sentiment(
+                source_html, [mention for mention, _ in profiles])
+        except Exception as e:
+            log.exception("Не удалось рассчитать индекс позитива для поста %s", first.id)
+            await self.notify(f"⚠️ Индекс позитива не рассчитан: {self.original_link(first.id)}\n{e!s:.500}")
+            sentiment_scores = {}
+
+        for mention, profile in profiles:
+            try:
+                positivity_index = sentiment_scores.get(mention.name.casefold())
+                if profile.kind == "person":
+                    self.store.record_entity_mention(
+                        profile.qid,
+                        profile.name,
+                        profile.kind,
+                        first.id,
+                        message_date.timestamp(),
+                        positivity_index,
+                        self.original_link(first.id),
+                    )
+                if self.store.entity_posted(profile.qid, month):
+                    continue
+                photo_url = profile.photo_url
+                source_link = htmlmod.escape(self.original_link(first.id), quote=True)
+                profile_source = (
+                    f'{profile.html}\n\n<a href="{source_link}">Упоминание в исходном посте</a>'
+                )
+                profile_html = await self.gemini.translate_html(profile_source)
+                if not profile_html:
+                    raise RuntimeError(f"Пустой текст карточки для {profile.qid}")
+
+                # Индексы упоминаний и позитива показываются только в ежедневной/еженедельной статистике.
+                published_html = profile_html
+                self.archive_entity_post(
+                    profile, mention, month, first.id, published_html, 1, positivity_index, "prepared")
+                if not photo_url:
+                    # Нет фото с разрешающей лицензией — публикуем карточку текстом.
+                    log.info("Карточка %r без фото: нет подходящего фото с разрешающей лицензией",
+                             mention.name)
+                    await self.send_signed(published_html)
+                    self.store.mark_entity_posted(profile.qid, month, first.id)
+                    self.archive_entity_post(
+                        profile, mention, month, first.id, published_html, 1, positivity_index, "published")
+                    continue
+
+                photo_data, suffix = await asyncio.to_thread(download_photo, photo_url)
+                with tempfile.NamedTemporaryFile(suffix=suffix, dir=TMP, delete=False) as image_file:
+                    image_file.write(photo_data)
+                    image_path = Path(image_file.name)
+
+                try:
+                    caption = self.signed(published_html)
+                    long_caption = tg_len(caption) > 1024
+                    if long_caption:
+                        caption = self.signed(
+                            f'<b>{htmlmod.escape(profile.name)}</b>\n'
+                            f'<a href="{htmlmod.escape(profile.photo_page_url or profile.source_url, quote=True)}">'
+                            f"Фото: Wikimedia Commons</a> — {htmlmod.escape(profile.photo_license or '')}"
+                        )
+                    sent = await self.client.send_file(
+                        self.target, str(image_path), caption=caption, parse_mode="html")
+                    if long_caption:
+                        await self.send_text(published_html, published_html, None, reply_to=sent.id)
+                finally:
+                    image_path.unlink(missing_ok=True)
+
+                self.store.mark_entity_posted(profile.qid, month, first.id)
+                self.archive_entity_post(
+                    profile, mention, month, first.id, published_html, 1, positivity_index, "published")
+            except Exception as e:
+                log.exception("Не удалось опубликовать карточку для %r", mention.name)
+                await self.notify(f"⚠️ Не удалось создать карточку для {mention.name}: "
+                                  f"{self.original_link(first.id)}\n{e!s:.500}")
+
+    async def retry_entity_post(self, message_id: int):
+        messages = await self.client.get_messages(self.source, ids=[message_id])
+        if not messages or not messages[0]:
+            raise LookupError(f"Исходный пост {message_id} не найден")
+        message = messages[0]
+        await self.publish_entity_posts([message], message.text or "")
+
+    async def publish_mention_report(self, start: datetime, end: datetime, period_label: str):
+        rows = self.store.entity_mention_stats(start.timestamp(), end.timestamp(), REPORT_TOP_LIMIT)
+        lines = [f"<b>Упоминания публичных людей: {htmlmod.escape(period_label)}</b>"]
+        if not rows:
+            lines.append("В текстах исходного канала за этот период упоминаний не найдено.")
+        else:
+            for index, row in enumerate(rows, start=1):
+                _, name, mention_count, positivity, _, source_link = row
+                positivity_text = "нет оценок" if positivity is None else f"{positivity:.0f}/100"
+                line = (
+                    f"{index}. <b>{htmlmod.escape(name)}</b> — {mention_count} "
+                    f"{russian_post_word(mention_count)}; индекс позитива: {positivity_text}"
+                )
+                if source_link:
+                    line += f' · <a href="{htmlmod.escape(source_link, quote=True)}">источник</a>'
+                lines.append(line)
+        report_html = "\n".join(lines)
+        await self.send_signed(report_html)
+
+    # ---------- вечерние посты: слово дня и факт дня ----------
+    async def day_posts(self, start: datetime, end: datetime) -> dict[int, str]:
+        """Тексты постов исходного канала за период: {id поста: текст}. Альбом — один пост."""
+        posts: dict[int, str] = {}
+        seen_groups = set()
+        async for m in self.client.iter_messages(self.source, offset_date=end):
+            if m.date < start:
+                break
+            text = (m.raw_text or "").strip()
+            if not text:
+                continue
+            if m.grouped_id:
+                if m.grouped_id in seen_groups:
+                    continue
+                seen_groups.add(m.grouped_id)
+            posts[m.id] = text
+        return posts
+
+    def archive_evening_post(self, kind: str, day: str, data: dict, published_html: str):
+        EVENING_DIR.mkdir(parents=True, exist_ok=True)
+        record = {"type": kind, "date": day, "model": EVENING_MODEL, **data, "published_html": published_html}
+        (EVENING_DIR / f"{day}_{kind}.json").write_text(
+            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    async def publish_evening_posts(self, start: datetime, end: datetime):
+        day = start.date().isoformat()
+        posts = await self.day_posts(start, end)
+        if len(posts) < EVENING_MIN_POSTS:
+            log.info("Вечерние посты за %s не публикую: постов %d (нужно %d)",
+                     day, len(posts), EVENING_MIN_POSTS)
+            return
+
+        word_post_ids = set()
+        try:
+            word = await self.gemini.word_of_day(posts)
+            word_post_ids.add(word.post_id)
+            word_html = format_word_of_day(word, self.original_link(word.post_id))
+            self.archive_evening_post("word", day, word.model_dump(), word_html)
+            await self.send_signed(word_html)
+        except Exception as e:
+            log.exception("Не удалось опубликовать слово дня за %s", day)
+            await self.notify(f"⚠️ Слово дня за {day} не опубликовано\n{e!s:.500}")
+
+        try:
+            fact = await self.gemini.fact_of_day(posts, word_post_ids)
+            fact_html = format_fact_of_day(fact, self.original_link(fact.post_id))
+            self.archive_evening_post("fact", day, fact.model_dump(), fact_html)
+            await self.send_signed(fact_html)
+        except Exception as e:
+            log.exception("Не удалось опубликовать факт дня за %s", day)
+            await self.notify(f"⚠️ Факт дня за {day} не опубликован\n{e!s:.500}")
+
+    # ---------- медиа ----------
+    async def read_image_texts(self, photos: list) -> list[str]:
+        """Переводы текста с картинок (только значимый текст не на русском); ошибки не мешают публикации."""
+        texts = []
+        for m, path in photos:
+            try:
+                result = await self.gemini.image_text(str(path))
+            except Exception as e:
+                log.exception("Не удалось прочитать текст на картинке %s", m.id)
+                await self.notify(f"⚠️ Текст на картинке не переведён: {self.original_link(m.id)}\n{e!s:.500}")
+                continue
+            if result.has_text and (result.language or "").lower() != "ru":
+                texts.append(result.russian.strip())
+        return texts
+
+    async def prepare_media(self, m, workdir: Path, post_text: str = ""):
+        path = Path(await m.download_media(file=str(workdir / str(m.id))))
+        is_video = m.video is not None and not m.gif and m.video_note is None
+        if not is_video:
+            return path, False, ""
+        dur = (m.file.duration or 0) / 60
+        size_mb = (m.file.size or 0) / 1_048_576
+        if dur > MAX_VIDEO_MIN or size_mb > MAX_VIDEO_MB:
+            log.info("Видео %s слишком длинное/большое (%.1f мин, %.0f МБ) — без субтитров", m.id, dur, size_mb)
+            summary = await self.summarize_video(path, workdir, m, post_text)
+            return path, True, summary
+        try:
+            processed_path, summary = await self.subtitle_video(path, workdir, m, post_text)
+            return processed_path, True, summary
+        except Exception as e:
+            log.exception("Субтитры для %s не получились", m.id)
+            await self.notify(f"⚠️ Субтитры не получились, видео опубликовано без них: "
+                              f"{self.original_link(m.id)}\n{e!s:.500}")
+            return path, True, ""
+
+    async def summarize_video(self, path: Path, workdir: Path, m, post_text: str = "") -> str:
+        audio = workdir / f"{m.id}.mp3"
+        if not await video.extract_audio(path, audio):
+            log.info("Видео %s без звука", m.id)
+            return ""
+        tr = await self.gemini.transcribe(str(audio))
+        segments = clean_segments(tr.segments, m.file.duration) if tr.has_speech else []
+        if not segments:
+            log.info("В видео %s нет речи", m.id)
+            return ""
+        if (tr.language or "").lower() == "ru":
+            russian_segments = clean_segments([
+                Segment(start=s.start, end=s.end, source_text=s.source_text,
+                        russian=s.source_text or s.russian)
+                for s in segments
+            ], m.file.duration)
+        else:
+            russian_segments = await self.gemini.translate_subtitles(segments)
+            russian_segments = clean_segments(russian_segments, m.file.duration)
+        summary = await self.gemini.summarize_video(russian_segments, post_text)
+        return summary[:VIDEO_SUMMARY_TEXT_LIMIT].rstrip()
+
+    async def subtitle_video(self, path: Path, workdir: Path, m, post_text: str = "") -> tuple[Path, str]:
+        audio = workdir / f"{m.id}.mp3"
+        if not await video.extract_audio(path, audio):
+            log.info("Видео %s без звука", m.id)
+            return path, ""
+        tr = await self.gemini.transcribe(str(audio))
+        segments = clean_segments(tr.segments, m.file.duration) if tr.has_speech else []
+        if not segments:
+            log.info("В видео %s нет речи", m.id)
+            return path, ""
+        if (tr.language or "").lower() == "ru":
+            russian_segments = clean_segments([
+                Segment(start=s.start, end=s.end, source_text=s.source_text,
+                        russian=s.source_text or s.russian)
+                for s in segments
+            ], m.file.duration)
+            log.info("Видео %s уже на русском", m.id)
+            summary = await self.gemini.summarize_video(russian_segments, post_text)
+            return path, summary[:VIDEO_SUMMARY_TEXT_LIMIT].rstrip()
+        else:
+            russian_segments = await self.gemini.translate_subtitles(segments)
+            russian_segments = clean_segments(russian_segments, m.file.duration)
+
+        summary = await self.gemini.summarize_video(russian_segments, post_text)
+        summary = summary[:VIDEO_SUMMARY_TEXT_LIMIT].rstrip()
+        srt = workdir / f"{m.id}_ru.srt"
+        srt.write_text(to_srt(russian_segments), encoding="utf-8")
+        log.info("Вшиваю субтитры в %s (%d реплик, язык %s)...", m.id, len(russian_segments), tr.language)
+        output = await video.burn(path, srt, workdir / f"{m.id}_ru.mp4",
+                                  m.file.width or 0, m.file.height or 0)
+        return output, summary
+
+    # ---------- обработка поста/альбома ----------
+    async def process(self, msgs: list):
+        msgs = [m for m in msgs if not self.store.seen(m.id)]
+        if not msgs:
+            return
+        first = msgs[0]
+        log.info("Пост %s (%d сообщ.)", first.id, len(msgs))
+
+        src_html = next((m.text for m in msgs if m.text), "") or ""
+        self.archive_post(msgs, src_html)
+        translated = await self.gemini.translate_html(src_html) if src_html.strip() else ""
+        post_text = translated
+        if translated and is_short_hebrew_post(src_html):
+            post_text = f"{translated}\n\n<i>{src_html}</i>"
+        footer = self.footer(first.id)
+        full = f"{post_text}\n\n{footer}" if post_text else footer
+        self.archive_post(msgs, src_html, translated, full)
+
+        media_msgs = [m for m in msgs if m.media and not isinstance(m.media, MessageMediaWebPage)]
+
+        if not media_msgs:
+            await self.send_text(full, post_text, footer, link_preview=bool(first.web_preview))
+            await self.publish_entity_posts(msgs, src_html)
+            return
+
+        workdir = TMP / str(first.id)
+        workdir.mkdir(exist_ok=True)
+        try:
+            prepared = [await self.prepare_media(m, workdir, src_html) for m in media_msgs]
+            files = [str(p) for p, _, _ in prepared]
+            image_texts = await self.read_image_texts(
+                [(m, path) for m, (path, is_vid, _) in zip(media_msgs, prepared) if not is_vid and getattr(m, "photo", None)])
+            if image_texts:
+                post_text = with_image_texts(post_text, image_texts)
+                full = f"{post_text}\n\n{footer}"
+                self.archive_post(msgs, src_html, translated, full)
+            long_caption = tg_len(full) > 1024
+            caption = footer if long_caption else full
+
+            if len(files) == 1:
+                path, is_vid, _ = prepared[0]
+                thumb = await video.make_thumb(path, workdir / "thumb.jpg") if is_vid else None
+                sent = await self.client.send_file(
+                    self.target, files[0], caption=caption, parse_mode="html",
+                    supports_streaming=True, thumb=str(thumb) if thumb else None)
+            else:
+                sent = await self.client.send_file(
+                    self.target, files, caption=[caption] + [""] * (len(files) - 1),
+                    parse_mode="html", supports_streaming=True)
+                sent = sent[0] if isinstance(sent, list) else sent
+
+            if long_caption and post_text:
+                await self.send_text(post_text, post_text, None, reply_to=sent.id)
+            for _, is_vid, summary in prepared:
+                if is_vid and summary:
+                    await self.client.send_message(self.target, summary)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        await self.publish_entity_posts(msgs, src_html)
+
+    async def send_text(self, full: str, translated: str, footer: str | None,
+                        link_preview: bool = False, reply_to=None):
+        if tg_len(full) <= 4096:
+            await self.client.send_message(self.target, full, parse_mode="html",
+                                           link_preview=link_preview, reply_to=reply_to)
+            return
+        # Слишком длинно: режем по абзацам без разметки.
+        plain = htmlmod.unescape(re.sub(r"<[^>]+>", "", translated))
+        chunks, cur = [], ""
+        for para in plain.split("\n"):
+            if len(cur) + len(para) + 1 > 3900:
+                chunks.append(cur)
+                cur = ""
+            cur += para + "\n"
+        chunks.append(cur)
+        for i, ch in enumerate(chunks):
+            last = i == len(chunks) - 1
+            text = htmlmod.escape(ch.strip())
+            if last and footer:
+                text += f"\n\n{footer}"
+            await self.client.send_message(self.target, text, parse_mode="html",
+                                           link_preview=False, reply_to=reply_to)
+
+    async def notify(self, text: str):
+        try:
+            await self.client.send_message(ERROR_CHAT, text, link_preview=False)
+        except Exception:
+            log.exception("Не удалось отправить уведомление")
+
+    # ---------- очередь ----------
+    async def worker(self):
+        while True:
+            msgs = await self.queue.get()
+            try:
+                await self.process(msgs)
+            except Exception as e:
+                log.exception("Ошибка обработки поста %s", msgs[0].id)
+                await self.notify(f"❌ Пост не опубликован: {self.original_link(msgs[0].id)}\n{e!s:.800}")
+            finally:
+                self.store.mark([m.id for m in msgs])
+                self.queue.task_done()
+
+    async def enqueue_history(self, msgs: list):
+        msgs = sorted((m for m in msgs if m), key=lambda m: m.id)
+        groups: list[list] = []
+        for m in msgs:
+            if m.grouped_id and groups and groups[-1][0].grouped_id == m.grouped_id:
+                groups[-1].append(m)
+            else:
+                groups.append([m])
+        for g in groups:
+            await self.queue.put(g)
+        if groups:
+            log.info("В очередь из истории: %d постов", len(groups))
+
+
+async def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true", help="публиковать в Избранное")
+    ap.add_argument("--backfill", type=int, default=0, help="обработать N последних постов")
+    ap.add_argument("--retry-entity-profiles", type=int,
+                    help="повторно обработать упоминания и карточки из указанного поста")
+    ap.add_argument("--evening-now", action="store_true",
+                    help="сразу опубликовать слово дня и факт дня по постам за сегодня и выйти")
+    args = ap.parse_args()
+    if args.retry_entity_profiles is not None and args.backfill:
+        ap.error("--retry-entity-profiles нельзя совмещать с --backfill")
+
+    client = TelegramClient(str(BASE / "session"), API_ID, API_HASH)
+    await client.start()  # при первом запуске спросит телефон и код
+    client.parse_mode = "html"  # m.text будет отдавать HTML с форматированием
+
+    await client.get_dialogs()  # чтобы клиент «знал» канал по числовому ID
+    try:
+        source = await client.get_entity(as_id(SOURCE))
+    except Exception:
+        sys.exit("Не нахожу исходный канал. Аккаунт должен быть на него подписан.")
+    if not args.dry_run and not TARGET:
+        sys.exit("Не задан TARGET_CHANNEL в .env (для проверки запусти с --dry-run)")
+    channel = await client.get_entity(as_id(TARGET)) if TARGET else None
+    target = "me" if args.dry_run else channel
+
+    store = Store(BASE / ("state_dry.db" if args.dry_run else "state.db"))
+    tr = Translator(client, source, target, store, channel)
+
+    if args.evening_now:
+        try:
+            now = datetime.now(REPORT_TIMEZONE)
+            await tr.publish_evening_posts(
+                datetime.combine(now.date(), datetime_time.min, REPORT_TIMEZONE), now)
+        finally:
+            await client.disconnect()
+        return
+
+    if args.retry_entity_profiles is not None:
+        try:
+            await tr.retry_entity_post(args.retry_entity_profiles)
+        finally:
+            await client.disconnect()
+        return
+
+    async def on_message(e):
+        if e.message.grouped_id:
+            return  # альбомы ловит отдельный обработчик
+        await tr.queue.put([e.message])
+
+    async def on_album(e):
+        await tr.queue.put(list(e.messages))
+
+    client.add_event_handler(on_message, events.NewMessage(chats=source))
+    client.add_event_handler(on_album, events.Album(chats=source))
+    asyncio.create_task(tr.worker())
+    asyncio.create_task(report_scheduler(tr))
+
+    if args.backfill:
+        await tr.enqueue_history(await client.get_messages(source, limit=args.backfill))
+    elif store.max_id():
+        # догоняем посты, пропущенные пока скрипт был выключен
+        await tr.enqueue_history(await client.get_messages(source, min_id=store.max_id(), limit=50))
+
+    log.info("Слушаю «%s» → %s", getattr(source, "title", SOURCE),
+             "Избранное" if args.dry_run else getattr(target, "title", TARGET))
+    await client.run_until_disconnected()
+
+
+def daily_report_window(now: datetime) -> tuple[datetime, datetime]:
+    local_today = now.astimezone(REPORT_TIMEZONE).date()
+    start = datetime.combine(local_today - timedelta(days=1), datetime_time.min, REPORT_TIMEZONE)
+    end = datetime.combine(local_today, datetime_time.min, REPORT_TIMEZONE)
+    return start, end
+
+
+def weekly_report_window(report_at: datetime) -> tuple[datetime, datetime]:
+    end = report_at.replace(hour=10, minute=0, second=0, microsecond=0).astimezone(REPORT_TIMEZONE)
+    start_utc = end.astimezone(timezone.utc) - timedelta(days=7)
+    return start_utc.astimezone(REPORT_TIMEZONE), end
+
+
+async def report_scheduler(translator: Translator):
+    while True:
+        now = datetime.now(REPORT_TIMEZONE)
+        # В субботу утром ежедневная статистика не публикуется.
+        if now.weekday() != 5 and (now.hour, now.minute) >= (9, 0):
+            daily_start, daily_end = daily_report_window(now)
+            period_key = daily_start.date().isoformat()
+            if not translator.store.report_sent("daily", period_key):
+                try:
+                    await translator.publish_mention_report(
+                        daily_start, daily_end, daily_start.strftime("%d.%m.%Y"))
+                except Exception as e:
+                    log.exception("Не удалось отправить ежедневную статистику за %s", period_key)
+                    await translator.notify(f"⚠️ Не удалось отправить ежедневную статистику за "
+                                            f"{period_key}\n{e!s:.500}")
+                else:
+                    translator.store.mark_report_sent("daily", period_key)
+
+        if now.weekday() == 6 and (now.hour, now.minute) >= (10, 0):
+            scheduled_at = now.replace(hour=10, minute=0, second=0, microsecond=0)
+            weekly_start, weekly_end = weekly_report_window(scheduled_at)
+            period_key = weekly_end.strftime("%Y-%m-%dT%H:%M%z")
+            if not translator.store.report_sent("weekly", period_key):
+                try:
+                    label = f"{weekly_start:%d.%m.%Y} — {weekly_end:%d.%m.%Y}"
+                    await translator.publish_mention_report(weekly_start, weekly_end, label)
+                except Exception as e:
+                    log.exception("Не удалось отправить еженедельную статистику за %s", period_key)
+                    await translator.notify(f"⚠️ Не удалось отправить еженедельную статистику за "
+                                            f"{period_key}\n{e!s:.500}")
+                else:
+                    translator.store.mark_report_sent("weekly", period_key)
+
+        # Слово и факт дня: не в пятницу (4) и не в субботу (5).
+        if now.weekday() not in (4, 5) and now.hour >= EVENING_POST_HOUR:
+            day_start = datetime.combine(now.date(), datetime_time.min, REPORT_TIMEZONE)
+            period_key = day_start.date().isoformat()
+            if not translator.store.report_sent("evening", period_key):
+                # Отмечаем сразу: ошибки уже приходят в «Избранное», повторять каждые 30 секунд не нужно.
+                translator.store.mark_report_sent("evening", period_key)
+                try:
+                    await translator.publish_evening_posts(day_start, now)
+                except Exception as e:
+                    log.exception("Не удалось подготовить вечерние посты за %s", period_key)
+                    await translator.notify(f"⚠️ Вечерние посты за {period_key} не опубликованы\n{e!s:.500}")
+        await asyncio.sleep(30)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

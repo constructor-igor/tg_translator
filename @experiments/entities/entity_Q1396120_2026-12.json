@@ -1,0 +1,18 @@
+{
+  "type": "entity_profile",
+  "entity_id": "Q1396120",
+  "name": "Яир Лапид",
+  "kind": "person",
+  "month": "2026-12",
+  "source_message_id": 68117,
+  "original_mention": "יאיר לפיד",
+  "published_html": "<b>Яир Лапид</b>\nизраильский журналист, писатель, драматург и государственный деятель\n<b>Род деятельности:</b> журналист, писатель, политик, киноактёр\n<b>Партия:</b> Еш Атид\n<b>Семья:</b> Супруг(а): Лихи Лапид\n<a href=\"https://www.wikidata.org/wiki/Q1396120\">Источник сведений: Wikidata</a>\n<a href=\"https://commons.wikimedia.org/wiki/File:Yair_Lapid_(D1237-011).jpg\">Фото: Wikimedia Commons</a> (Лицензия: &lt;a href=&quot;https://creativecommons.org/licenses/by-sa/3.0&quot;&gt;CC BY-SA 3.0&lt;/a&gt;; автор: Avi Ohayon)\n\n<a href=\"https://t.me/amitsegal/68117\">Упоминание в исходном посте</a>",
+  "mention_index": 1,
+  "positivity_index": 50.0,
+  "source_url": "https://www.wikidata.org/wiki/Q1396120",
+  "photo_page_url": "https://commons.wikimedia.org/wiki/File:Yair_Lapid_(D1237-011).jpg",
+  "photo_license": "CC BY-SA 3.0",
+  "photo_license_url": "https://creativecommons.org/licenses/by-sa/3.0",
+  "photo_credit": "Avi Ohayon",
+  "status": "published"
+}

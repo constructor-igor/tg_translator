@@ -1,0 +1,18 @@
+{
+  "type": "entity_profile",
+  "entity_id": "Q16132277",
+  "name": "יצחק מירון",
+  "kind": "person",
+  "month": "2026-12",
+  "source_message_id": 68132,
+  "original_mention": "יצחק מירון",
+  "published_html": "<b>Ицхак Мирон</b>\nизраильский политик\n<b>Семья:</b> подтвержденные публичные сведения не найдены\n<a href=\"https://www.wikidata.org/wiki/Q16132277\">Источник сведений: Wikidata</a>\n<a href=\"https://commons.wikimedia.org/wiki/File:Yitzhak_Meron.jpg\">Фото: Wikimedia Commons</a> (Лицензия: &lt;a href=&quot;https://creativecommons.org/licenses/by-sa/4.0&quot;&gt;CC BY-SA 4.0&lt;/a&gt;; автор: Sara, Afula municipality employee)\n\n<a href=\"https://t.me/amitsegal/68132\">Упоминание в исходном посте</a>",
+  "mention_index": 1,
+  "positivity_index": 55.0,
+  "source_url": "https://www.wikidata.org/wiki/Q16132277",
+  "photo_page_url": "https://commons.wikimedia.org/wiki/File:Yitzhak_Meron.jpg",
+  "photo_license": "CC BY-SA 4.0",
+  "photo_license_url": "https://creativecommons.org/licenses/by-sa/4.0",
+  "photo_credit": "Sara, Afula municipality employee",
+  "status": "published"
+}

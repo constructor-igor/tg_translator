@@ -1,0 +1,8 @@
+.env
+session.session*
+*.db
+tmp/
+.venv/
+__pycache__/
+translator.log
+@experiments/posts/*.json
