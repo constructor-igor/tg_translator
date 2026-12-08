@@ -23,6 +23,8 @@ class FakeStore:
     def __init__(self):
         self.entity_posts = set()
         self.mentions = set()
+        self.teasers = {}
+        self.fulfilled = {}
 
     def seen(self, msg_id):
         return msg_id == 0
@@ -36,6 +38,15 @@ class FakeStore:
 
     def record_entity_mention(self, entity_id, name, kind, message_id, source_ts, positivity, source_link):
         self.mentions.add((entity_id, name, kind, message_id, source_ts, positivity, source_link))
+
+    def add_teaser(self, source_id, target_id, text, source_ts):
+        self.teasers[source_id] = (target_id, text)
+
+    def open_teasers(self, since_ts):
+        return {k: v for k, v in self.teasers.items() if k not in self.fulfilled}
+
+    def fulfill_teaser(self, source_id, by_source_id):
+        self.fulfilled[source_id] = by_source_id
 
 
 class PostTextTests(unittest.IsolatedAsyncioTestCase):
@@ -61,9 +72,53 @@ class PostTextTests(unittest.IsolatedAsyncioTestCase):
             translate_html=AsyncMock(return_value=translated),
             extract_entities=AsyncMock(return_value=[]),
             score_entity_sentiment=AsyncMock(return_value={}),
+            teaser_check=AsyncMock(return_value=main.TeaserCheck()),
         )
         translator.entity_profiles = SimpleNamespace(lookup=AsyncMock(return_value=None))
         return translator
+
+    def message(self, msg_id, text):
+        return SimpleNamespace(id=msg_id, text=text, media=None, web_preview=False,
+                               date=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc))
+
+    async def test_teaser_is_highlighted_and_follow_up_replies_to_it(self):
+        translator = self.make_translator("Скоро: документ, который вы все захотите прочесть")
+        translator.client.send_message = AsyncMock(side_effect=[SimpleNamespace(id=500), SimpleNamespace(id=501)])
+        translator.gemini.teaser_check = AsyncMock(side_effect=[
+            main.TeaserCheck(is_teaser=True),
+            main.TeaserCheck(fulfills_teaser_id=10),
+        ])
+
+        await translator.process([self.message(10, "עוד מעט: מסמך שכולכם תרצו לקרוא")])
+        teaser_call = translator.client.send_message.await_args_list[0]
+        self.assertTrue(teaser_call.args[1].startswith("🔜 <b>АНОНС</b>\n\n<b>Скоро: документ"))
+        self.assertIn("#перевод #анонс", teaser_call.args[1])
+        self.assertIsNone(teaser_call.kwargs["reply_to"])
+
+        await translator.process([self.message(11, "הנה המסמך המלא")])
+        follow_call = translator.client.send_message.await_args_list[1]
+        self.assertEqual(follow_call.kwargs["reply_to"], 500)
+        self.assertNotIn("АНОНС", follow_call.args[1])
+        self.assertEqual(translator.store.open_teasers(0), {})
+        # Второй вызов получил открытый анонс как кандидата.
+        self.assertEqual(translator.gemini.teaser_check.await_args_list[1].args[1], {10: "עוד מעט: מסמך שכולכם תרצו לקרוא"})
+
+    async def test_reply_failure_falls_back_to_plain_post(self):
+        translator = self.make_translator("Документ")
+        translator.store.add_teaser(10, 500, "עוד מעט", 0)
+        translator.client.send_message = AsyncMock(side_effect=[RuntimeError("reply gone"), SimpleNamespace(id=502)])
+        translator.gemini.teaser_check = AsyncMock(return_value=main.TeaserCheck(fulfills_teaser_id=10))
+
+        await translator.process([self.message(11, "הנה המסמך")])
+
+        self.assertIsNone(translator.client.send_message.await_args_list[1].kwargs.get("reply_to"))
+        self.assertEqual(translator.store.open_teasers(0), {10: (500, "עוד מעט")})
+
+    async def test_long_post_without_open_teasers_skips_check(self):
+        translator = self.make_translator("Перевод")
+        long_text = " ".join(f"משפט {i}." for i in range(8))
+        await translator.process([self.message(12, long_text)])
+        translator.gemini.teaser_check.assert_not_awaited()
 
     async def publish_text(self, source, translated):
         translator = self.make_translator(translated)

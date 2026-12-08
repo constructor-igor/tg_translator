@@ -27,7 +27,7 @@ from telethon.tl.types import MessageMediaWebPage
 
 from entity_profiles import EntityProfile, EntityProfileSource, download_photo
 import video
-from gemini_ai import EntityMention, Gemini, Segment, clean_segments, to_srt
+from gemini_ai import EntityMention, Gemini, Segment, TeaserCheck, clean_segments, to_srt
 
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")           # свои секреты (необязательно)
@@ -133,7 +133,14 @@ TAGS = {
     "word": "#слово_дня",
     "fact": "#факт_дня",
     "stats": "#статистика",
+    "teaser": "#анонс",
 }
+TEASER_WINDOW_HOURS = 24  # сколько ждём, что Амит выпустит обещанное в анонсе
+
+
+def teaser_html(translated: str) -> str:
+    """Перевод анонса (вариант Б): заголовок «АНОНС» и жирный текст."""
+    return f"🔜 <b>АНОНС</b>\n\n<b>{translated}</b>"
 
 SIGNATURE_LINE = "──────────────"
 
@@ -286,6 +293,27 @@ class Store:
             "(report_type TEXT NOT NULL, period_key TEXT NOT NULL, sent_ts REAL NOT NULL, "
             "PRIMARY KEY (report_type, period_key))"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS teasers "
+            "(source_id INTEGER PRIMARY KEY, target_id INTEGER NOT NULL, text TEXT NOT NULL, "
+            "source_ts REAL NOT NULL, fulfilled_by INTEGER)"
+        )
+        self.db.commit()
+
+    def add_teaser(self, source_id: int, target_id: int, text: str, source_ts: float):
+        self.db.execute("INSERT OR REPLACE INTO teasers VALUES (?, ?, ?, ?, NULL)",
+                        (source_id, target_id, text, source_ts))
+        self.db.commit()
+
+    def open_teasers(self, since_ts: float) -> dict[int, tuple[int, str]]:
+        """Невыполненные анонсы: id в источнике -> (id в нашем канале, текст)."""
+        rows = self.db.execute(
+            "SELECT source_id, target_id, text FROM teasers WHERE fulfilled_by IS NULL AND source_ts>=?",
+            (since_ts,)).fetchall()
+        return {source_id: (target_id, text) for source_id, target_id, text in rows}
+
+    def fulfill_teaser(self, source_id: int, by_source_id: int):
+        self.db.execute("UPDATE teasers SET fulfilled_by=? WHERE source_id=?", (by_source_id, source_id))
         self.db.commit()
 
     def seen(self, msg_id: int) -> bool:
@@ -365,9 +393,10 @@ class Translator:
             return f"https://t.me/{uname}/{msg_id}"
         return f"https://t.me/c/{self.source.id}/{msg_id}"
 
-    def footer(self, msg_id: int) -> str:
+    def footer(self, msg_id: int, teaser: bool = False) -> str:
+        tags = f"{TAGS['translation']} {TAGS['teaser']}" if teaser else TAGS["translation"]
         link = (f'🔗 <a href="{self.original_link(msg_id)}">{htmlmod.escape(LINK_TEXT)}</a>'
-                f" · {TAGS['translation']}")
+                f" · {tags}")
         return f"{link}\n{self.signature}" if self.signature else link
 
     def tail(self, tag: str | None = None) -> str:
@@ -735,17 +764,31 @@ class Translator:
             return
         self.archive_post(msgs, src_html)
         translated = await self.gemini.translate_html(src_html) if src_html.strip() else ""
-        post_text = translated
+        teaser = await self.check_teaser(first.id, src_html)
+        open_teaser = self.open_teasers().get(teaser.fulfills_teaser_id)
+        reply_to = open_teaser[0] if open_teaser else None
+        if reply_to:
+            log.info("Пост %s выполняет анонс %s — публикую ответом", first.id, teaser.fulfills_teaser_id)
+        post_text = teaser_html(translated) if translated and teaser.is_teaser else translated
         if translated and is_short_hebrew_post(src_html):
-            post_text = f"{translated}\n\n<i>{src_html}</i>"
-        footer = self.footer(first.id)
+            post_text = f"{post_text}\n\n<i>{src_html}</i>"
+        footer = self.footer(first.id, teaser=bool(translated and teaser.is_teaser))
         full = f"{post_text}\n\n{footer}" if post_text else footer
         self.archive_post(msgs, src_html, translated, full)
 
         media_msgs = [m for m in msgs if m.media and not isinstance(m.media, MessageMediaWebPage)]
 
         if not media_msgs:
-            await self.send_text(full, post_text, footer, link_preview=bool(first.web_preview))
+            try:
+                sent = await self.send_text(full, post_text, footer, link_preview=bool(first.web_preview),
+                                            reply_to=reply_to)
+            except Exception:
+                if not reply_to:
+                    raise
+                log.exception("Ответ на анонс не получился, публикую пост %s без привязки", first.id)
+                reply_to = None
+                sent = await self.send_text(full, post_text, footer, link_preview=bool(first.web_preview))
+            self.after_publish(first, src_html, teaser, sent, reply_to)
             await self.publish_entity_posts(msgs, src_html)
             return
 
@@ -763,17 +806,29 @@ class Translator:
             long_caption = tg_len(full) > 1024
             caption = footer if long_caption else full
 
-            if len(files) == 1:
-                path, is_vid, _ = prepared[0]
-                thumb = await video.make_thumb(path, workdir / "thumb.jpg") if is_vid else None
-                sent = await self.client.send_file(
-                    self.target, files[0], caption=caption, parse_mode="html",
-                    supports_streaming=True, thumb=str(thumb) if thumb else None)
-            else:
-                sent = await self.client.send_file(
+            thumb = None
+            if len(files) == 1 and prepared[0][1]:
+                thumb = await video.make_thumb(prepared[0][0], workdir / "thumb.jpg")
+
+            async def send_media(reply):
+                if len(files) == 1:
+                    return await self.client.send_file(
+                        self.target, files[0], caption=caption, parse_mode="html",
+                        supports_streaming=True, thumb=str(thumb) if thumb else None, reply_to=reply)
+                result = await self.client.send_file(
                     self.target, files, caption=[caption] + [""] * (len(files) - 1),
-                    parse_mode="html", supports_streaming=True)
-                sent = sent[0] if isinstance(sent, list) else sent
+                    parse_mode="html", supports_streaming=True, reply_to=reply)
+                return result[0] if isinstance(result, list) else result
+
+            try:
+                sent = await send_media(reply_to)
+            except Exception:
+                if not reply_to:
+                    raise
+                log.exception("Ответ на анонс не получился, публикую пост %s без привязки", first.id)
+                reply_to = None
+                sent = await send_media(None)
+            self.after_publish(first, src_html, teaser, sent, reply_to)
 
             if long_caption and post_text:
                 await self.send_text(post_text, post_text, None, reply_to=sent.id)
@@ -784,12 +839,40 @@ class Translator:
             shutil.rmtree(workdir, ignore_errors=True)
         await self.publish_entity_posts(msgs, src_html)
 
+    # ---------- анонсы ----------
+    def open_teasers(self) -> dict[int, tuple[int, str]]:
+        return self.store.open_teasers(time.time() - TEASER_WINDOW_HOURS * 3600)
+
+    async def check_teaser(self, msg_id: int, src_html: str) -> TeaserCheck:
+        """Анонс ли пост и выполняет ли он недавний анонс. Ошибка Gemini — пост выходит как обычно."""
+        plain = htmlmod.unescape(re.sub(r"<[^>]+>", "", src_html)).strip()
+        if not plain:
+            return TeaserCheck()
+        teasers = {sid: text for sid, (_, text) in self.open_teasers().items() if sid != msg_id}
+        # Анонсы короткие; длинный пост проверяем, только если есть чего ждать.
+        if not teasers and not is_short_hebrew_post(src_html):
+            return TeaserCheck()
+        try:
+            return await self.gemini.teaser_check(plain, teasers)
+        except Exception:
+            log.exception("Не удалось проверить анонс для поста %s", msg_id)
+            return TeaserCheck()
+
+    def after_publish(self, first, src_html: str, teaser: TeaserCheck, sent, reply_to):
+        if reply_to:
+            self.store.fulfill_teaser(teaser.fulfills_teaser_id, first.id)
+        if teaser.is_teaser and sent is not None:
+            ts = first.date.timestamp() if getattr(first, "date", None) else time.time()
+            text = htmlmod.unescape(re.sub(r"<[^>]+>", "", src_html)).strip()
+            self.store.add_teaser(first.id, sent.id, text, ts)
+            log.info("Пост %s — анонс, жду продолжения %d ч", first.id, TEASER_WINDOW_HOURS)
+
     async def send_text(self, full: str, translated: str, footer: str | None,
                         link_preview: bool = False, reply_to=None):
+        """Публикует текст (при необходимости частями); возвращает первое сообщение."""
         if tg_len(full) <= 4096:
-            await self.client.send_message(self.target, full, parse_mode="html",
-                                           link_preview=link_preview, reply_to=reply_to)
-            return
+            return await self.client.send_message(self.target, full, parse_mode="html",
+                                                  link_preview=link_preview, reply_to=reply_to)
         # Слишком длинно: режем по абзацам без разметки.
         plain = htmlmod.unescape(re.sub(r"<[^>]+>", "", translated))
         chunks, cur = [], ""
@@ -799,13 +882,16 @@ class Translator:
                 cur = ""
             cur += para + "\n"
         chunks.append(cur)
+        first_sent = None
         for i, ch in enumerate(chunks):
             last = i == len(chunks) - 1
             text = htmlmod.escape(ch.strip())
             if last and footer:
                 text += f"\n\n{footer}"
-            await self.client.send_message(self.target, text, parse_mode="html",
-                                           link_preview=False, reply_to=reply_to)
+            sent = await self.client.send_message(self.target, text, parse_mode="html",
+                                                  link_preview=False, reply_to=reply_to)
+            first_sent = first_sent or sent
+        return first_sent
 
     async def notify(self, text: str):
         try:

@@ -210,6 +210,22 @@ class FactOfDay(BaseModel):
     post_id: int
 
 
+TEASER_TASK = (
+    "You receive a new Telegram post by Israeli political journalist Amit Segal (usually Hebrew) and a list of "
+    "his recent teaser posts, each with post_id. Decide two things.\n"
+    "1. is_teaser: true only if the new post mainly announces content that will be published later "
+    "(for example 'עוד מעט', 'בקרוב', 'בהמשך', 'הערב ב...', 'מחר נפרסם', 'stay tuned') and does not yet "
+    "deliver that content itself. A normal news post is not a teaser.\n"
+    "2. fulfills_teaser_id: the post_id of a recent teaser whose promised content the new post actually "
+    "delivers. Use 0 if none clearly matches. Be conservative: choose a teaser only when the match is clear."
+)
+
+
+class TeaserCheck(BaseModel):
+    is_teaser: bool = False
+    fulfills_teaser_id: int = 0
+
+
 async def _retry(coro_factory, what: str, retries: int = 3):
     last = None
     for attempt in range(1, retries + 1):
@@ -293,6 +309,33 @@ class Gemini:
         if fact.post_id not in posts or fact.post_id in exclude_ids:
             raise ValueError(f"Gemini указал неподходящий пост {fact.post_id} для факта дня")
         return fact
+
+    async def teaser_check(self, post_text: str, teasers: dict[int, str]) -> TeaserCheck:
+        """Анонс ли это, и какой из недавних анонсов этот пост выполняет (0 — никакой)."""
+        payload = json.dumps({
+            "new_post": post_text,
+            "recent_teasers": [{"post_id": pid, "text": text} for pid, text in sorted(teasers.items())],
+        }, ensure_ascii=False)
+
+        async def call():
+            resp = await self.client.aio.models.generate_content(
+                model=self.model,
+                contents=wrap_untrusted(payload, kind="Telegram posts to classify"),
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction(TEASER_TASK),
+                    response_mime_type="application/json",
+                    response_schema=TeaserCheck,
+                    temperature=0.1,
+                ),
+            )
+            if not isinstance(resp.parsed, TeaserCheck):
+                raise ValueError(f"неожиданный ответ Gemini (анонс): {(resp.text or '')[:200]}")
+            return resp.parsed
+
+        result = await _retry(call, "анонс")
+        if result.fulfills_teaser_id not in teasers:
+            result.fulfills_teaser_id = 0
+        return result
 
     async def translate_html(self, html: str) -> str:
         if not html.strip():
