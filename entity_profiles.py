@@ -2,8 +2,10 @@ import asyncio
 import html
 import json
 import re
+import sqlite3
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from urllib.parse import urlencode, urlsplit
 from urllib.error import HTTPError
@@ -29,6 +31,78 @@ _POLITICAL_ROLE_TERMS = (
 )
 
 
+# Известные политики: фамилия или полное имя на иврите → запись Wikidata. Так упоминания только по фамилии
+# («איזנקוט») находят нужного человека без поиска. Неоднозначные фамилии (פרץ, עבאס) — только полным именем.
+KNOWN_PEOPLE = {
+    "Q796885": ("איזנקוט", "גדי איזנקוט"),
+    "Q43723": ("נתניהו", "בנימין נתניהו", "ביבי"),
+    "Q1396120": ("לפיד", "יאיר לפיד"),
+    "Q557436": ("גנץ", "בני גנץ"),
+    "Q39318": ("בנט", "נפתלי בנט"),
+    "Q58311": ("ליברמן", "אביגדור ליברמן"),
+    "Q18759744": ("סמוטריץ'", "בצלאל סמוטריץ'"),
+    "Q12403861": ("בן גביר", "איתמר בן גביר"),
+    "Q2670985": ("דרעי", "אריה דרעי"),
+    "Q113045208": ("גולדקנופף", "יצחק גולדקנופף"),
+    "Q983258": ("הרצוג", "יצחק הרצוג", "הנשיא הרצוג"),
+    "Q2330458": ("לוין", "יריב לוין"),
+    "Q1711779": ("אדלשטיין", "יולי אדלשטיין"),
+    "Q569975": ("יאיר גולן",),
+    "Q966349": ("סער", "גדעון סער"),
+    "Q110612168": ("בהרב-מיארה", "גלי בהרב-מיארה"),
+    "Q472117": ("עמיר פרץ",),
+    "Q62394296": ("מנסור עבאס",),
+    "Q2386604": ("גפני", "משה גפני"),
+    "Q3593944": ("סטרוק", "אורית סטרוק"),
+    "Q723506": ("גלנט", "יואב גלנט"),
+    "Q487304": ("ישראל כ\"ץ", "השר כ\"ץ"),  # «כ"ץ» без имени может быть и Хаимом Кацем
+    "Q2420712": ("טיבי", "אחמד טיבי"),
+}
+
+CACHE_TTL_DAYS = 30  # найденная справка
+CACHE_MISS_TTL_DAYS = 7  # «не найдено» — перепроверяем чаще: в Wikidata могут появиться данные
+
+
+class ProfileCache:
+    """Кэш справок в SQLite: имя → справка (или «не найдено»), чтобы не ходить в Wikidata повторно."""
+
+    def __init__(self, path):
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS profiles (kind TEXT NOT NULL, name_key TEXT NOT NULL, "
+            "profile TEXT, saved_ts REAL NOT NULL, PRIMARY KEY (kind, name_key))"
+        )
+        self._db.commit()
+
+    def get(self, kind: str, name_key: str):
+        """(True, справка или None) если в кэше и не устарело, иначе (False, None)."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT profile, saved_ts FROM profiles WHERE kind=? AND name_key=?", (kind, name_key)
+            ).fetchone()
+        if row is None:
+            return False, None
+        profile_json, saved_ts = row
+        ttl = CACHE_TTL_DAYS if profile_json else CACHE_MISS_TTL_DAYS
+        if time.time() - saved_ts > ttl * 86400:
+            return False, None
+        return True, EntityProfile(**json.loads(profile_json)) if profile_json else None
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    def put(self, kind: str, name_key: str, profile: "EntityProfile | None"):
+        profile_json = json.dumps(asdict(profile), ensure_ascii=False) if profile else None
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO profiles VALUES (?, ?, ?, ?)",
+                (kind, name_key, profile_json, time.time()),
+            )
+            self._db.commit()
+
+
 @dataclass(frozen=True)
 class EntityProfile:
     qid: str
@@ -43,13 +117,39 @@ class EntityProfile:
     photo_credit: str
 
 
+_KNOWN_BY_NAME: dict[str, str] = {}
+
+
 class EntityProfileSource:
+    def __init__(self, cache_path=None):
+        self._cache = ProfileCache(cache_path) if cache_path else None
+
     async def lookup(self, mention: EntityMention) -> EntityProfile | None:
-        return await asyncio.to_thread(self._lookup, mention.name, mention.kind)
+        return await asyncio.to_thread(self._cached_lookup, mention.name, mention.kind)
+
+    def _cached_lookup(self, name: str, kind: str) -> EntityProfile | None:
+        name_key = self._normalize(name)
+        if self._cache is not None:
+            found, profile = self._cache.get(kind, name_key)
+            if found:
+                return profile
+        profile = self._lookup(name, kind)  # ошибки сети не кэшируются — пробуем в следующий раз
+        if self._cache is not None:
+            self._cache.put(kind, name_key, profile)
+        return profile
+
+    @classmethod
+    def known_qid(cls, name: str) -> str | None:
+        if not _KNOWN_BY_NAME:
+            for qid, names in KNOWN_PEOPLE.items():
+                for known_name in names:
+                    _KNOWN_BY_NAME[cls._normalize(known_name)] = qid
+        return _KNOWN_BY_NAME.get(cls._normalize(name))
 
     @lru_cache(maxsize=256)
     def _lookup(self, name: str, kind: str) -> EntityProfile | None:
-        candidates = self._search(name)
+        known = self.known_qid(name) if kind == "person" else None
+        candidates = {known} if known else self._search(name)
         if not candidates:
             return None
 

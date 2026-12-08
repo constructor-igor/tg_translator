@@ -67,7 +67,8 @@ class EveningPostTests(unittest.IsolatedAsyncioTestCase):
 
     def test_fact_format(self):
         html = main.format_fact_of_day(FACT, "https://t.me/amitsegal/3")
-        self.assertTrue(html.startswith("💡 <b>Факт дня</b>"))
+        self.assertTrue(html.startswith(f"{main.FACT_STRIPE}\n💡 <b>Факт дня</b>\n{main.FACT_STRIPE}\n"))
+        self.assertEqual(main.FACT_STRIPE, "🟧" * 10)
         self.assertIn("<b>Почему это важно:</b> Конец переговоров.", html)
 
     async def test_publishes_word_and_fact_from_different_posts(self):
@@ -122,6 +123,19 @@ class ChannelSignatureTests(unittest.IsolatedAsyncioTestCase):
         await translator.send_signed("<b>report</b>")
         sent = translator.client.send_message.await_args.args[1]
         self.assertEqual(sent, "<b>report</b>\n\n" + translator.signature)
+
+    async def test_tags(self):
+        translator = main.Translator.__new__(main.Translator)
+        translator.signature = main.channel_signature(self.CHANNEL)
+        translator.source = SimpleNamespace(username="amitsegal", id=1)
+        translator.target = "target"
+        translator.client = SimpleNamespace(send_message=AsyncMock())
+
+        self.assertIn('</a> · #перевод\n' + main.SIGNATURE_LINE, translator.footer(5))
+
+        await translator.send_signed("<b>report</b>", main.TAGS["stats"])
+        sent = translator.client.send_message.await_args.args[1]
+        self.assertEqual(sent, "<b>report</b>\n\n#статистика\n" + translator.signature)
 
 
 if __name__ == "__main__":

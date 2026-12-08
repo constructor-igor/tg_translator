@@ -72,6 +72,7 @@ TELEGRAM_POST_TEXT_LIMIT = 4096
 VIDEO_SUMMARY_TEXT_LIMIT = int(TELEGRAM_POST_TEXT_LIMIT * 0.75)
 REPORT_TIMEZONE = ZoneInfo("Asia/Jerusalem")
 REPORT_TOP_LIMIT = 10
+REPORT_HOUR = 10  # дневная (кроме субботы) и недельная (воскресенье) статистика
 EVENING_POST_HOUR = int(env("EVENING_POST_HOUR", "22"))
 EVENING_MIN_POSTS = 5  # если за день постов меньше, вечерние посты не публикуются
 
@@ -119,6 +120,16 @@ def with_image_texts(post_text: str, image_texts: list[str]) -> str:
     return "\n\n".join(([post_text] if post_text else []) + blocks)
 
 
+# Теги внизу постов — по ним в канале можно найти все посты одного вида.
+TAGS = {
+    "translation": "#перевод",
+    "person": "#персона",
+    "organization": "#организация",
+    "word": "#слово_дня",
+    "fact": "#факт_дня",
+    "stats": "#статистика",
+}
+
 SIGNATURE_LINE = "──────────────"
 
 
@@ -135,10 +146,17 @@ def channel_signature(channel) -> str:
     return f"{SIGNATURE_LINE}\n📢 {name}"
 
 
+# Цветные полосы выделяют вечерние посты в ленте: синяя — слово дня, оранжевая — факт дня.
+WORD_STRIPE = "🟦" * 10
+FACT_STRIPE = "🟧" * 10
+
+
 def format_word_of_day(word, post_link: str) -> str:
     e = htmlmod.escape
     lines = [
+        WORD_STRIPE,
         "📖 <b>Слово дня из лексикона Сегала</b>",
+        WORD_STRIPE,
         "",
         f"<b>{e(word.hebrew_with_nikud)}</b> — <i>{e(word.transliteration)}</i>",
         f"Корень: <b>{e(word.root)}</b>",
@@ -164,7 +182,9 @@ def format_word_of_day(word, post_link: str) -> str:
 def format_fact_of_day(fact, post_link: str) -> str:
     e = htmlmod.escape
     return "\n".join([
+        FACT_STRIPE,
         "💡 <b>Факт дня</b>",
+        FACT_STRIPE,
         "",
         f"<b>{e(fact.title)}</b>",
         "",
@@ -176,16 +196,65 @@ def format_fact_of_day(fact, post_link: str) -> str:
     ])
 
 
-def russian_post_word(count: int) -> str:
+def russian_plural(count: int, one: str, few: str, many: str) -> str:
     last_two = count % 100
     last = count % 10
     if 11 <= last_two <= 14:
-        return "постов"
+        return many
     if last == 1:
-        return "пост"
+        return one
     if 2 <= last <= 4:
-        return "поста"
-    return "постов"
+        return few
+    return many
+
+
+def russian_post_word(count: int) -> str:
+    return russian_plural(count, "пост", "поста", "постов")
+
+
+HEBREW_RE = re.compile(r"[֐-׿]")
+# Рекламные посты канала (их не переводим и не публикуем): помечены хэштегом или фразой «рекламный материал».
+AD_RE = re.compile(
+    r"#\s*(?:תוכן_שיווקי|תוכן_ממומן|פרסומת|ממומן|בשיתוף)\b"
+    r"|תוכן\s+(?:שיווקי|ממומן)",
+)
+
+
+def is_advertisement(text: str) -> bool:
+    return bool(AD_RE.search(text or ""))
+
+
+TONE_LEGEND = (
+    "Тон (оценка ИИ): 🔴 0–3 · 🟡 4–6 · 🟢 7–10\n"
+    "<i>Тон рассчитан искусственным интеллектом по текстам опубликованных постов, среди которых есть "
+    "цитаты других людей. Это не мнение Амита Сегаля.</i>"
+)
+
+
+def tone_mark(positivity: float | None) -> str:
+    """Индекс позитива 0–100 → кружок + число 0–10 (🔴 0–3, 🟡 4–6, 🟢 7–10)."""
+    if positivity is None:
+        return ""
+    score = max(0, min(10, int(positivity / 10 + 0.5)))
+    circle = "🔴" if score <= 3 else ("🟡" if score <= 6 else "🟢")
+    return f"{circle}{score}"
+
+
+def format_mention_report(title: str, people: list[tuple[str, int, float | None]]) -> str:
+    """people: (имя, число упоминаний, средний индекс позитива 0–100 или None), уже отсортированы."""
+    lines = [f"📊 <b>{htmlmod.escape(title)}</b>", ""]
+    if not people:
+        lines.append("За этот период упоминаний не найдено.")
+        return "\n".join(lines)
+    for index, (name, count, positivity) in enumerate(people, start=1):
+        line = (f"{index}. <b>{htmlmod.escape(name)}</b> — {count} "
+                f"{russian_plural(count, 'упоминание', 'упоминания', 'упоминаний')}")
+        mark = tone_mark(positivity)
+        if mark:
+            line += f" · {mark}"
+        lines.append(line)
+    lines += ["", TONE_LEGEND]
+    return "\n".join(lines)
 
 
 class Store:
@@ -281,7 +350,7 @@ class Translator:
         self.store = store
         self.signature = channel_signature(channel)
         self.gemini = Gemini(GEMINI_KEY, GEMINI_MODEL, EVENING_MODEL, IMAGE_MODEL)
-        self.entity_profiles = EntityProfileSource()
+        self.entity_profiles = EntityProfileSource(BASE / "entity_cache.db")
         self.queue: asyncio.Queue[list] = asyncio.Queue()
 
     # ---------- ссылки ----------
@@ -292,15 +361,21 @@ class Translator:
         return f"https://t.me/c/{self.source.id}/{msg_id}"
 
     def footer(self, msg_id: int) -> str:
-        link = f'🔗 <a href="{self.original_link(msg_id)}">{htmlmod.escape(LINK_TEXT)}</a>'
+        link = (f'🔗 <a href="{self.original_link(msg_id)}">{htmlmod.escape(LINK_TEXT)}</a>'
+                f" · {TAGS['translation']}")
         return f"{link}\n{self.signature}" if self.signature else link
 
-    def signed(self, html: str) -> str:
-        return f"{html}\n\n{self.signature}" if self.signature else html
+    def tail(self, tag: str | None = None) -> str:
+        """Низ отдельного поста: тег, линия и название канала."""
+        return "\n".join(part for part in (tag, self.signature) if part)
 
-    async def send_signed(self, html: str, reply_to=None):
-        """Отдельный пост (карточка, статистика, вечерние) с подписью канала внизу."""
-        await self.send_text(self.signed(html), html, self.signature or None, reply_to=reply_to)
+    def signed(self, html: str, tag: str | None = None) -> str:
+        tail = self.tail(tag)
+        return f"{html}\n\n{tail}" if tail else html
+
+    async def send_signed(self, html: str, tag: str | None = None, reply_to=None):
+        """Отдельный пост (карточка, статистика, вечерние) с тегом и подписью канала внизу."""
+        await self.send_text(self.signed(html, tag), html, self.tail(tag) or None, reply_to=reply_to)
 
     def archive_post(self, msgs: list, original_html: str, translated: str | None = None,
                      published_html: str | None = None):
@@ -420,13 +495,14 @@ class Translator:
 
                 # Индексы упоминаний и позитива показываются только в ежедневной/еженедельной статистике.
                 published_html = profile_html
+                entity_tag = TAGS["person"] if profile.kind == "person" else TAGS["organization"]
                 self.archive_entity_post(
                     profile, mention, month, first.id, published_html, 1, positivity_index, "prepared")
                 if not photo_url:
                     # Нет фото с разрешающей лицензией — публикуем карточку текстом.
                     log.info("Карточка %r без фото: нет подходящего фото с разрешающей лицензией",
                              mention.name)
-                    await self.send_signed(published_html)
+                    await self.send_signed(published_html, entity_tag)
                     self.store.mark_entity_posted(profile.qid, month, first.id)
                     self.archive_entity_post(
                         profile, mention, month, first.id, published_html, 1, positivity_index, "published")
@@ -438,13 +514,14 @@ class Translator:
                     image_path = Path(image_file.name)
 
                 try:
-                    caption = self.signed(published_html)
+                    caption = self.signed(published_html, entity_tag)
                     long_caption = tg_len(caption) > 1024
                     if long_caption:
                         caption = self.signed(
                             f'<b>{htmlmod.escape(profile.name)}</b>\n'
                             f'<a href="{htmlmod.escape(profile.photo_page_url or profile.source_url, quote=True)}">'
-                            f"Фото: Wikimedia Commons</a> — {htmlmod.escape(profile.photo_license or '')}"
+                            f"Фото: Wikimedia Commons</a> — {htmlmod.escape(profile.photo_license or '')}",
+                            entity_tag,
                         )
                     sent = await self.client.send_file(
                         self.target, str(image_path), caption=caption, parse_mode="html")
@@ -468,24 +545,26 @@ class Translator:
         message = messages[0]
         await self.publish_entity_posts([message], message.text or "")
 
-    async def publish_mention_report(self, start: datetime, end: datetime, period_label: str):
+    async def russian_name(self, name: str) -> str:
+        """Имя из Wikidata без русской формы (на иврите) — переводим; при ошибке оставляем как есть."""
+        if not HEBREW_RE.search(name):
+            return name
+        try:
+            translated = await self.gemini.translate_html(htmlmod.escape(name))
+        except Exception:
+            log.exception("Не удалось перевести имя %r для статистики", name)
+            return name
+        plain = htmlmod.unescape(re.sub(r"<[^>]+>", "", translated or "")).strip()
+        return plain or name
+
+    async def publish_mention_report(self, start: datetime, end: datetime, title: str):
         rows = self.store.entity_mention_stats(start.timestamp(), end.timestamp(), REPORT_TOP_LIMIT)
-        lines = [f"<b>Упоминания публичных людей: {htmlmod.escape(period_label)}</b>"]
-        if not rows:
-            lines.append("В текстах исходного канала за этот период упоминаний не найдено.")
-        else:
-            for index, row in enumerate(rows, start=1):
-                _, name, mention_count, positivity, _, source_link = row
-                positivity_text = "нет оценок" if positivity is None else f"{positivity:.0f}/100"
-                line = (
-                    f"{index}. <b>{htmlmod.escape(name)}</b> — {mention_count} "
-                    f"{russian_post_word(mention_count)}; индекс позитива: {positivity_text}"
-                )
-                if source_link:
-                    line += f' · <a href="{htmlmod.escape(source_link, quote=True)}">источник</a>'
-                lines.append(line)
-        report_html = "\n".join(lines)
-        await self.send_signed(report_html)
+        people = [
+            (await self.russian_name(name), mention_count, positivity)
+            for _, name, mention_count, positivity, _, _ in rows
+        ]
+        report_html = format_mention_report(title, people)
+        await self.send_signed(report_html, TAGS["stats"])
 
     # ---------- вечерние посты: слово дня и факт дня ----------
     async def day_posts(self, start: datetime, end: datetime) -> dict[int, str]:
@@ -496,7 +575,7 @@ class Translator:
             if m.date < start:
                 break
             text = (m.raw_text or "").strip()
-            if not text:
+            if not text or is_advertisement(text):
                 continue
             if m.grouped_id:
                 if m.grouped_id in seen_groups:
@@ -525,7 +604,7 @@ class Translator:
             word_post_ids.add(word.post_id)
             word_html = format_word_of_day(word, self.original_link(word.post_id))
             self.archive_evening_post("word", day, word.model_dump(), word_html)
-            await self.send_signed(word_html)
+            await self.send_signed(word_html, TAGS["word"])
         except Exception as e:
             log.exception("Не удалось опубликовать слово дня за %s", day)
             await self.notify(f"⚠️ Слово дня за {day} не опубликовано\n{e!s:.500}")
@@ -534,7 +613,7 @@ class Translator:
             fact = await self.gemini.fact_of_day(posts, word_post_ids)
             fact_html = format_fact_of_day(fact, self.original_link(fact.post_id))
             self.archive_evening_post("fact", day, fact.model_dump(), fact_html)
-            await self.send_signed(fact_html)
+            await self.send_signed(fact_html, TAGS["fact"])
         except Exception as e:
             log.exception("Не удалось опубликовать факт дня за %s", day)
             await self.notify(f"⚠️ Факт дня за {day} не опубликован\n{e!s:.500}")
@@ -637,6 +716,9 @@ class Translator:
         log.info("Пост %s (%d сообщ.)", first.id, len(msgs))
 
         src_html = next((m.text for m in msgs if m.text), "") or ""
+        if is_advertisement(src_html):
+            log.info("Пост %s — реклама, не перевожу и не публикую", first.id)
+            return
         self.archive_post(msgs, src_html)
         translated = await self.gemini.translate_html(src_html) if src_html.strip() else ""
         post_text = translated
@@ -829,14 +911,15 @@ def weekly_report_window(report_at: datetime) -> tuple[datetime, datetime]:
 async def report_scheduler(translator: Translator):
     while True:
         now = datetime.now(REPORT_TIMEZONE)
-        # В субботу утром ежедневная статистика не публикуется.
-        if now.weekday() != 5 and (now.hour, now.minute) >= (9, 0):
+        # Дневная статистика за вчера — в 10:00, кроме субботы. В воскресенье после неё — недельная.
+        if now.weekday() != 5 and now.hour >= REPORT_HOUR:
             daily_start, daily_end = daily_report_window(now)
             period_key = daily_start.date().isoformat()
             if not translator.store.report_sent("daily", period_key):
                 try:
                     await translator.publish_mention_report(
-                        daily_start, daily_end, daily_start.strftime("%d.%m.%Y"))
+                        daily_start, daily_end,
+                        f"Кого упоминал Амит Сегаль {daily_start:%d.%m.%Y}")
                 except Exception as e:
                     log.exception("Не удалось отправить ежедневную статистику за %s", period_key)
                     await translator.notify(f"⚠️ Не удалось отправить ежедневную статистику за "
@@ -844,14 +927,14 @@ async def report_scheduler(translator: Translator):
                 else:
                     translator.store.mark_report_sent("daily", period_key)
 
-        if now.weekday() == 6 and (now.hour, now.minute) >= (10, 0):
+        if now.weekday() == 6 and now.hour >= REPORT_HOUR:
             scheduled_at = now.replace(hour=10, minute=0, second=0, microsecond=0)
             weekly_start, weekly_end = weekly_report_window(scheduled_at)
             period_key = weekly_end.strftime("%Y-%m-%dT%H:%M%z")
             if not translator.store.report_sent("weekly", period_key):
                 try:
-                    label = f"{weekly_start:%d.%m.%Y} — {weekly_end:%d.%m.%Y}"
-                    await translator.publish_mention_report(weekly_start, weekly_end, label)
+                    title = f"Кого упоминал Амит Сегаль за неделю {weekly_start:%d.%m} — {weekly_end:%d.%m.%Y}"
+                    await translator.publish_mention_report(weekly_start, weekly_end, title)
                 except Exception as e:
                     log.exception("Не удалось отправить еженедельную статистику за %s", period_key)
                     await translator.notify(f"⚠️ Не удалось отправить еженедельную статистику за "
