@@ -36,6 +36,63 @@ class EntityProfileSourceTests(unittest.TestCase):
 
         self.assertTrue(self.source._is_public_entity(organization, "organization", types))
 
+    def test_historical_people_are_rejected(self):
+        def person(birth):
+            return {
+                "claims": {
+                    "P31": [{"mainsnak": {"snaktype": "value", "datavalue": {"value": {"id": "Q5"}}}}],
+                    "P569": [{"mainsnak": {"snaktype": "value", "datavalue": {"value": {"time": birth}}}}],
+                },
+                "sitelinks": {"hewiki": {"url": "https://he.wikipedia.org/wiki/Example"}},
+            }
+
+        self.assertFalse(self.source._is_public_entity(person("+0880-00-00T00:00:00Z"), "person", {}))  # Папа Ландон
+        self.assertTrue(self.source._is_public_entity(person("+1930-04-05T00:00:00Z"), "person", {}))
+
+    def test_surname_only_person_is_not_searched_unless_known(self):
+        with patch.object(self.source, "_search") as search, \
+                patch.object(self.source, "_get_items", return_value={}) as get_items:
+            self.assertIsNone(self.source._lookup("שרעבי", "person"))
+            search.assert_not_called()
+            get_items.assert_not_called()
+
+            self.source._lookup("הרב לנדו", "person")
+            search.assert_not_called()
+            get_items.assert_called_once()
+            self.assertEqual(get_items.call_args.args[0], {"Q6637865"})
+
+    def test_landau_spellings_map_to_rabbi_dov_lando(self):
+        for name in ("לנדו", "הרב לנדו", "מרן הרב לנדו", "דב לנדו"):
+            self.assertEqual(EntityProfileSource.known_qid(name), "Q6637865")
+        self.assertIsNone(EntityProfileSource.known_qid("לנדאו"))  # Узи Ландау — другой человек
+
+    def test_quote_marks_do_not_break_known_names(self):
+        for name in ('ישראל כ"ץ', "ישראל כ״ץ", "ישראל כץ"):
+            self.assertEqual(EntityProfileSource.known_qid(name), "Q487304")
+        self.assertEqual(EntityProfileSource.known_qid("האדמו״ר מגור"), "Q2566141")
+        self.assertEqual(EntityProfileSource.known_qid("טרופר"), "Q6940081")
+        self.assertIsNone(EntityProfileSource.known_qid("כהנא"))
+        self.assertIsNone(EntityProfileSource.known_qid("הירש"))
+
+    def test_photo_license_is_a_real_link(self):
+        item = {
+            "id": "Q100", "labels": {"ru": {"value": "Тестовый политик"}},
+            "descriptions": {"ru": {"value": "Политик"}},
+            "sitelinks": {"hewiki": {"url": "https://he.wikipedia.org/wiki/Example"}},
+            "claims": {"P31": [{"mainsnak": {"snaktype": "value", "datavalue": {"value": {"id": "Q5"}}}}]},
+        }
+        with (
+            patch.object(self.source, "_search", return_value={"Q100"}),
+            patch.object(self.source, "_get_items", side_effect=[{"Q100": item}, {}]),
+            patch.object(self.source, "_licensed_photo", return_value=(
+                "https://upload.wikimedia.org/x.jpg", "https://commons.wikimedia.org/wiki/File:X.jpg",
+                "CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0", "A & B")),
+        ):
+            profile = self.source._lookup("Тестовый политик", "person")
+        self.assertIn('(Лицензия: <a href="https://creativecommons.org/licenses/by-sa/4.0">CC BY-SA 4.0</a>; '
+                      "автор: A &amp; B)", profile.html)
+        self.assertNotIn("&lt;a", profile.html)
+
     def test_only_reusable_photo_licenses_are_accepted(self):
         self.assertTrue(self.source._license_allowed("CC BY-SA 4.0"))
         self.assertTrue(self.source._license_allowed("Public domain"))
@@ -116,7 +173,7 @@ class EntityProfileSourceTests(unittest.TestCase):
                 "Автор",
             )),
         ):
-            profile = self.source._lookup("Имя", "person")
+            profile = self.source._lookup("Тестовый политик", "person")
 
         self.assertIsNotNone(profile)
         get_items.assert_any_call({"Q100"}, "labels|descriptions|claims|sitelinks/urls")

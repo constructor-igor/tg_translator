@@ -17,7 +17,9 @@ import sqlite3
 import sys
 import tempfile
 import time
+import urllib.request
 from datetime import datetime, time as datetime_time, timedelta, timezone
+from urllib.parse import urlsplit
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -134,6 +136,7 @@ TAGS = {
     "fact": "#факт_дня",
     "stats": "#статистика",
     "teaser": "#анонс",
+    "surname": "#фамилия",
 }
 TEASER_WINDOW_HOURS = 24  # сколько ждём, что Амит выпустит обещанное в анонсе
 
@@ -161,6 +164,75 @@ def channel_signature(channel) -> str:
 # Цветные полосы выделяют вечерние посты в ленте: синяя — слово дня, оранжевая — факт дня.
 WORD_STRIPE = "🟦" * 10
 FACT_STRIPE = "🟧" * 10
+SURNAME_STRIPE = "🟩" * 10
+# «Откуда фамилия»: в паузу, когда Амит молчит дольше SURNAME_QUIET_MINUTES, в окне часов; раз в день.
+SURNAME_HOURS = (12, 20)
+SURNAME_FRIDAY_END_HOUR = 15  # в пятницу — до шаббата
+SURNAME_QUIET_MINUTES = 60
+SURNAME_CANDIDATE_DAYS = 7  # берём самых упоминаемых за неделю
+SURNAME_MAX_ATTEMPTS = 3  # сколько кандидатов пробуем за раз (пропуски тоже засчитываются на месяц)
+
+
+# Сайты-генераторы родословных и «значений фамилий» — не источник для этимологии.
+UNRELIABLE_SOURCE_DOMAINS = (
+    "ancestry.", "forebears.io", "mynamestats.com", "houseofnames.com", "surnamedb.com", "familysearch.org",
+    "myheritage.", "geni.com", "behindthename.com", "namecensus.com", "wikitree.com", "facebook.com",
+    "instagram.com", "tiktok.com", "youtube.com", "reddit.com", "quora.com", "pinterest.",
+)
+
+
+def fetch_source_text(url: str, max_chars: int = 20000) -> tuple[str, str] | None:
+    """Скачивает страницу из поиска (ссылка Google — редирект): (настоящий url, текст) или None."""
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            final = response.geturl()
+            if "html" not in (response.headers.get_content_type() or ""):
+                return None
+            raw = response.read(3 * 1024 * 1024)
+            charset = response.headers.get_content_charset() or "utf-8"
+    except Exception:
+        return None
+    host = (urlsplit(final).hostname or "").lower()
+    if not final.startswith("https://") or "vertexaisearch" in host:
+        return None
+    if any(bad in host for bad in UNRELIABLE_SOURCE_DOMAINS):
+        return None
+    page = raw.decode(charset, errors="replace")
+    page = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", page)
+    text = htmlmod.unescape(re.sub(r"<[^>]+>", " ", page))
+    text = re.sub(r"\s+", " ", text).strip()
+    return (final, text[:max_chars]) if len(text) > 300 else None
+
+
+def format_surname_post(name: str, story, sources: list[tuple[str | None, str]] = ()) -> str:
+    """sources — список (url или None, название) по номерам, на которые ссылается story.sources."""
+    e = htmlmod.escape
+    surname = f"<b>{e(story.surname_hebrew)}</b>" if story.surname_hebrew else ""
+    if story.surname_russian:
+        surname += f" ({e(story.surname_russian)})" if surname else f"<b>{e(story.surname_russian)}</b>"
+    lines = [SURNAME_STRIPE, f"🔤 <b>Откуда фамилия: {e(name)}</b>", SURNAME_STRIPE, ""]
+    if surname:
+        lines += [surname, ""]
+    lines.append(e(story.origin))
+    if story.surname_type:
+        lines += ["", f"🌍 <b>Тип фамилии:</b> {e(story.surname_type)}"]
+    same_root = [w.strip() for w in story.same_root if w.strip()]
+    if same_root:
+        lines += ["", "🌱 <b>Связанные слова на иврите:</b>", *(f"• {e(w)}" for w in same_root)]
+    used = [sources[i] for i in story.sources if 0 <= i < len(sources)]
+    if used:
+        links = [f'<a href="{e(url, quote=True)}">{e(title)}</a>' if url else e(title) for url, title in used]
+        lines += ["", "📚 <b>Источники:</b> " + " · ".join(links)]
+    lines += ["", "<i>Текст подготовлен ИИ только по указанным источникам и проверен по ним.</i>"]
+    return "\n".join(lines)
+
+
+def surname_time_allowed(now: datetime) -> bool:
+    if now.weekday() == 5:  # суббота
+        return False
+    end = SURNAME_FRIDAY_END_HOUR if now.weekday() == 4 else SURNAME_HOURS[1]
+    return SURNAME_HOURS[0] <= now.hour < end
 
 
 def format_word_of_day(word, post_link: str) -> str:
@@ -243,6 +315,25 @@ TONE_LEGEND = (
 )
 
 
+LETTER_RE = re.compile(r"[א-תA-Za-zА-Яа-яЁё]")  # настоящие буквы, а не одни огласовки/знаки
+UNRESOLVED_REPORT_LIMIT = 15
+
+
+def format_unresolved_report(rows: list[tuple[str, int, str]], start: datetime, end: datetime) -> str:
+    """Отчёт админу: кого бот не распознал за неделю. rows: (имя, число постов, ссылка на последний пост)."""
+    header = f"🔎 <b>Не распознаны за неделю {start:%d.%m} — {end:%d.%m.%Y}</b>"
+    if not rows:
+        return f"{header}\n\nВсе упомянутые люди распознаны."
+    lines = [
+        f'{i}. <a href="{htmlmod.escape(link, quote=True)}">{htmlmod.escape(name)}</a> — '
+        f"{count} {russian_post_word(count)}"
+        for i, (name, count, link) in enumerate(rows, 1)
+    ]
+    return (f"{header}\n\n" + "\n".join(lines)
+            + "\n\nЧтобы бот узнавал кого-то из них по фамилии, его нужно добавить в KNOWN_PEOPLE "
+              "(entity_profiles.py).")
+
+
 def tone_mark(positivity: float | None) -> str:
     """Индекс позитива 0–100 → кружок + число 0–10 (🔴 0–3, 🟡 4–6, 🟢 7–10)."""
     if positivity is None:
@@ -298,7 +389,37 @@ class Store:
             "(source_id INTEGER PRIMARY KEY, target_id INTEGER NOT NULL, text TEXT NOT NULL, "
             "source_ts REAL NOT NULL, fulfilled_by INTEGER)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS unresolved_names "
+            "(name TEXT NOT NULL, message_id INTEGER NOT NULL, source_ts REAL NOT NULL, "
+            "PRIMARY KEY (name, message_id))"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS surname_posts "
+            "(entity_id TEXT NOT NULL, month TEXT NOT NULL, message_id INTEGER NOT NULL, "
+            "PRIMARY KEY (entity_id, month))"
+        )
         self.db.commit()
+
+    def surname_done(self, entity_id: str, month: str) -> bool:
+        return self.db.execute("SELECT 1 FROM surname_posts WHERE entity_id=? AND month=?",
+                               (entity_id, month)).fetchone() is not None
+
+    def mark_surname(self, entity_id: str, month: str, message_id: int):
+        """message_id=0 — человек пропущен (нечего надёжно рассказать), до следующего месяца не пробуем."""
+        self.db.execute("INSERT OR REPLACE INTO surname_posts VALUES (?, ?, ?)", (entity_id, month, message_id))
+        self.db.commit()
+
+    def record_unresolved(self, name: str, message_id: int, source_ts: float):
+        self.db.execute("INSERT OR IGNORE INTO unresolved_names VALUES (?, ?, ?)", (name, message_id, source_ts))
+        self.db.commit()
+
+    def unresolved_stats(self, start_ts: float, end_ts: float, limit: int) -> list[tuple[str, int, int]]:
+        """Нераспознанные имена за период: (имя, сколько постов, последний пост)."""
+        return self.db.execute(
+            "SELECT name, COUNT(*) AS cnt, MAX(message_id) FROM unresolved_names "
+            "WHERE source_ts>=? AND source_ts<? GROUP BY name ORDER BY cnt DESC, name LIMIT ?",
+            (start_ts, end_ts, limit)).fetchall()
 
     def add_teaser(self, source_id: int, target_id: int, text: str, source_ts: float):
         self.db.execute("INSERT OR REPLACE INTO teasers VALUES (?, ?, ?, ?, NULL)",
@@ -409,7 +530,7 @@ class Translator:
 
     async def send_signed(self, html: str, tag: str | None = None, reply_to=None):
         """Отдельный пост (карточка, статистика, вечерние) с тегом и подписью канала внизу."""
-        await self.send_text(self.signed(html, tag), html, self.tail(tag) or None, reply_to=reply_to)
+        return await self.send_text(self.signed(html, tag), html, self.tail(tag) or None, reply_to=reply_to)
 
     def archive_post(self, msgs: list, original_html: str, translated: str | None = None,
                      published_html: str | None = None):
@@ -483,6 +604,9 @@ class Translator:
                 profile = await self.entity_profiles.lookup(mention)
                 if profile is None:
                     log.info("Не удалось однозначно подтвердить публичную запись для %r", mention.name)
+                    # Люди без записи — кандидаты в KNOWN_PEOPLE для еженедельного отчёта админу.
+                    if mention.kind == "person" and LETTER_RE.search(mention.name):
+                        self.store.record_unresolved(mention.name.strip(), first.id, message_date.timestamp())
                     continue
                 if profile.qid in seen_ids:
                     continue
@@ -551,8 +675,9 @@ class Translator:
                     caption = self.signed(published_html, entity_tag)
                     long_caption = tg_len(caption) > 1024
                     if long_caption:
+                        display_name = await self.russian_name(profile.name)  # в Wikidata бывает только иврит
                         caption = self.signed(
-                            f'<b>{htmlmod.escape(profile.name)}</b>\n'
+                            f'<b>{htmlmod.escape(display_name)}</b>\n'
                             f'<a href="{htmlmod.escape(profile.photo_page_url or profile.source_url, quote=True)}">'
                             f"Фото: Wikimedia Commons</a> — {htmlmod.escape(profile.photo_license or '')}",
                             entity_tag,
@@ -578,6 +703,83 @@ class Translator:
             raise LookupError(f"Исходный пост {message_id} не найден")
         message = messages[0]
         await self.publish_entity_posts([message], message.text or "")
+
+    # ---------- «Откуда фамилия» ----------
+    async def last_source_post_time(self) -> datetime:
+        """Время последнего поста Амита (запоминается в process; после старта — спрашиваем Telegram)."""
+        last = getattr(self, "last_source_ts", None)
+        if last is None:
+            msgs = await self.client.get_messages(self.source, limit=1)
+            last = msgs[0].date if msgs else datetime.now(timezone.utc)
+            self.last_source_ts = last
+        return last
+
+    async def prepare_surname_post(self, now: datetime):
+        """Ищет кандидата и готовит пост. Возвращает (entity_id, html, данные) или None."""
+        month = now.strftime("%Y-%m")
+        start = now - timedelta(days=SURNAME_CANDIDATE_DAYS)
+        rows = self.store.entity_mention_stats(start.timestamp(), now.timestamp(), 30)
+        attempts = 0
+        for entity_id, name, *_ in rows:
+            if self.store.surname_done(entity_id, month):
+                continue
+            if attempts >= SURNAME_MAX_ATTEMPTS:
+                break
+            attempts += 1
+            wiki = await asyncio.to_thread(self.entity_profiles.wikipedia_texts, entity_id)
+            if not wiki:
+                log.info("Фамилия %s: нет статьи в Википедии — пропускаю до следующего месяца", name)
+                self.store.mark_surname(entity_id, month, 0)
+                continue
+            display_name = await self.russian_name(name)
+            research = await self.gemini.surname_research(display_name)
+            # Тексты источников скачиваем сами: пишем и проверяем только по ним, а не по пересказу поиска.
+            sources: list[tuple[str | None, str]] = []
+            texts: list[tuple[str, str]] = []
+            for url, title in research.sources:
+                page = await asyncio.to_thread(fetch_source_text, url)
+                if page is None:
+                    continue
+                real_url, text = page
+                sources.append((real_url, title or urlsplit(real_url).hostname or "источник"))
+                texts.append((sources[-1][1], text))
+            for lang, (url, text) in wiki.items():
+                sources.append((url, f"Википедия ({lang})"))
+                texts.append((sources[-1][1], text))
+            story = await self.gemini.surname_story(display_name, texts)
+            if not story.skip:
+                check = await self.gemini.surname_check(story, [texts[i] for i in story.sources])
+                if not check.ok:
+                    log.info("Фамилия %s: проверка не прошла, не публикую. Не подтверждено: %s",
+                             name, "; ".join(check.unsupported) or "—")
+                    story.skip = True
+            if story.skip:
+                log.info("Фамилия %s: подтверждённых источниками фактов нет — пропускаю до следующего месяца", name)
+                self.store.mark_surname(entity_id, month, 0)
+                continue
+            html = format_surname_post(display_name, story, sources)
+            return entity_id, html, {"entity_id": entity_id, "name": display_name, "research": research.notes,
+                                     "sources_used": [sources[i] for i in story.sources], **story.model_dump()}
+        return None
+
+    async def publish_surname_post(self, now: datetime) -> bool:
+        prepared = await self.prepare_surname_post(now)
+        if prepared is None:
+            log.info("Фамилия: подходящих кандидатов сегодня нет")
+            return False
+        entity_id, html, data = prepared
+        sent = await self.send_signed(html, TAGS["surname"])
+        self.store.mark_surname(entity_id, now.strftime("%Y-%m"), sent.id if sent else 0)
+        self.archive_evening_post("surname", now.date().isoformat(), data, html)
+        log.info("Опубликован пост о фамилии: %s", data["name"])
+        return True
+
+    async def send_unresolved_report(self, start: datetime, end: datetime):
+        """Админу в личку (ERROR_CHAT), не в канал: кандидаты в KNOWN_PEOPLE за неделю."""
+        rows = self.store.unresolved_stats(start.timestamp(), end.timestamp(), UNRESOLVED_REPORT_LIMIT)
+        report = format_unresolved_report(
+            [(name, count, self.original_link(last_id)) for name, count, last_id in rows], start, end)
+        await self.client.send_message(ERROR_CHAT, report, parse_mode="html", link_preview=False)
 
     async def russian_name(self, name: str) -> str:
         """Имя из Wikidata без русской формы (на иврите) — переводим; при ошибке оставляем как есть."""
@@ -756,6 +958,9 @@ class Translator:
         if not msgs:
             return
         first = msgs[0]
+        post_date = getattr(first, "date", None)
+        if post_date and (getattr(self, "last_source_ts", None) is None or post_date > self.last_source_ts):
+            self.last_source_ts = post_date  # для паузы перед «Откуда фамилия»
         log.info("Пост %s (%d сообщ.)", first.id, len(msgs))
 
         src_html = next((m.text for m in msgs if m.text), "") or ""
@@ -1041,6 +1246,27 @@ async def report_scheduler(translator: Translator):
                                             f"{period_key}\n{e!s:.500}")
                 else:
                     translator.store.mark_report_sent("weekly", period_key)
+
+            # Админу: кого бот не распознал за ту же неделю.
+            if not translator.store.report_sent("unresolved", period_key):
+                translator.store.mark_report_sent("unresolved", period_key)  # не повторять при ошибке
+                try:
+                    await translator.send_unresolved_report(weekly_start, weekly_end)
+                except Exception:
+                    log.exception("Не удалось отправить отчёт о нераспознанных именах за %s", period_key)
+
+        # «Откуда фамилия»: раз в день, в паузу у Амита дольше часа, в окне часов (не в шаббат).
+        today_key = now.date().isoformat()
+        if surname_time_allowed(now) and not translator.store.report_sent("surname", today_key):
+            try:
+                last_post = await translator.last_source_post_time()
+                quiet = now - last_post.astimezone(REPORT_TIMEZONE) >= timedelta(minutes=SURNAME_QUIET_MINUTES)
+                if quiet and translator.queue.empty():
+                    translator.store.mark_report_sent("surname", today_key)  # одна попытка в день
+                    await translator.publish_surname_post(now)
+            except Exception as e:
+                log.exception("Не удалось опубликовать пост о фамилии")
+                await translator.notify(f"⚠️ Пост «Откуда фамилия» не опубликован\n{e!s:.500}")
 
         # Слово и факт дня: не в пятницу (4) и не в субботу (5).
         if now.weekday() not in (4, 5) and now.hour >= EVENING_POST_HOUR:

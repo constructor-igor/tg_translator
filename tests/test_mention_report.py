@@ -16,6 +16,30 @@ main.log.disabled = True
 
 
 class MentionReportTests(unittest.IsolatedAsyncioTestCase):
+    def test_unresolved_names_are_counted_per_post(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store = main.Store(Path(tmp) / "state.db")
+            store.record_unresolved("פרץ", 1, 100)
+            store.record_unresolved("פרץ", 1, 100)  # тот же пост — один раз
+            store.record_unresolved("פרץ", 5, 200)
+            store.record_unresolved("שרעבי", 3, 150)
+            store.record_unresolved("ישן", 2, 10)  # вне периода
+            self.assertEqual(store.unresolved_stats(50, 300, 10), [("פרץ", 2, 5), ("שרעבי", 1, 3)])
+            store.db.close()
+
+    def test_unresolved_report_format(self):
+        from datetime import datetime
+        start, end = datetime(2026, 12, 6), datetime(2026, 12, 13)
+        html = main.format_unresolved_report([("פרץ", 6, "https://t.me/amitsegal/5"), ("<x>", 1, "https://t.me/amitsegal/6")],
+                                             start, end)
+        self.assertTrue(html.startswith("🔎 <b>Не распознаны за неделю 06.12 — 13.12.2026</b>"))
+        self.assertIn('1. <a href="https://t.me/amitsegal/5">פרץ</a> — 6 постов', html)
+        self.assertIn("&lt;x&gt;</a> — 1 пост", html)
+        self.assertIn("KNOWN_PEOPLE", html)
+        self.assertIn("Все упомянутые люди распознаны", main.format_unresolved_report([], start, end))
+
     def test_tone_mark_scale(self):
         self.assertEqual(main.tone_mark(50), "🟡5")
         self.assertEqual(main.tone_mark(40), "🟡4")

@@ -226,6 +226,65 @@ class TeaserCheck(BaseModel):
     fulfills_teaser_id: int = 0
 
 
+SURNAME_RESEARCH_TASK = (
+    "Research with Google Search the origin of the surname of the given Israeli public figure AS A WORD: "
+    "etymology, language, literal meaning, how and where the surname appeared, and any documented change of "
+    "the surname (for example hebraization or a clerk's spelling change). Prefer reliable sources: linguists, "
+    "onomastic dictionaries, encyclopedias, quality newspapers. Report only what the sources actually say, "
+    "attribute each fact to its source (name the source), and note when sources disagree or hedge. "
+    "Do not add anything from your own memory. If nothing reliable is found, say exactly that."
+)
+
+SURNAME_TASK = (
+    "You prepare a short Russian-language post for a Telegram channel about Israeli politics that explains "
+    "the origin of a politician's surname AS A WORD: its language, root or components, literal meaning and "
+    "how it appeared. It is about the word, not about the person's family. Input: the person's name and a "
+    "numbered list of sources with their full text (web pages and Wikipedia articles).\n"
+    "STRICT RULE: every statement must be directly supported by the text of the given sources. Do not use your "
+    "own memory at all: no extra languages, dialects, meanings, dates or details. Keep the sources' hedging "
+    "('считается', 'по одной из версий') and attribute claims ('по данным ...'). If sources disagree, say so. "
+    "If the sources do not explain the origin of the surname, set skip=true.\n"
+    "Fields:\n"
+    "- surname_hebrew: the surname in Hebrew script (without nikud); surname_russian: its usual Russian spelling.\n"
+    "- origin: 2-4 sentences on where the word comes from.\n"
+    "- surname_type: one short phrase in Russian supported by the sources, or an empty string.\n"
+    "- same_root: 0-3 Hebrew words that are parts of the surname or share its root, each as 'слово на иврите — "
+    "транслитерация — перевод', only if a source says the surname is built from them; otherwise empty.\n"
+    "- sources: ids of the sources that support the text (at least one).\n"
+    "- skip: true if the sources contain nothing reliable about the origin of the surname.\n"
+    "Write in Russian, plain text without HTML or Markdown, names in Cyrillic transliteration."
+)
+
+SURNAME_CHECK_TASK = (
+    "You are a strict fact-checker. You get a short Russian text about the origin of a surname and the full "
+    "texts of its sources. Split the text into individual factual claims (including meanings of words, "
+    "languages, dates, places, the type of the surname and each listed related word). For each claim decide "
+    "whether it is directly supported by the source texts. Hedged wording in the text is fine only if the "
+    "source supports the claim itself. A claim that is plausible but absent from the sources is NOT supported. "
+    "Return ok=true only if every claim is supported; list every unsupported claim in Russian."
+)
+
+
+class SurnameStory(BaseModel):
+    skip: bool = False
+    surname_hebrew: str = ""
+    surname_russian: str = ""
+    origin: str = ""
+    surname_type: str = ""
+    same_root: List[str] = []
+    sources: List[int] = []
+
+
+class SurnameResearch(BaseModel):
+    notes: str = ""
+    sources: List[tuple[str, str]] = []  # (url, title) из Google Search
+
+
+class SurnameCheck(BaseModel):
+    ok: bool = False
+    unsupported: List[str] = []
+
+
 async def _retry(coro_factory, what: str, retries: int = 3):
     last = None
     for attempt in range(1, retries + 1):
@@ -309,6 +368,88 @@ class Gemini:
         if fact.post_id not in posts or fact.post_id in exclude_ids:
             raise ValueError(f"Gemini указал неподходящий пост {fact.post_id} для факта дня")
         return fact
+
+    async def surname_research(self, name: str) -> SurnameResearch:
+        """Шаг 1: поиск в Google — заметки о происхождении фамилии и источники (url, название)."""
+        async def call():
+            resp = await self.client.aio.models.generate_content(
+                model=self.evening_model,
+                contents=f"Public figure: {name}. Research the origin of the surname.",
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction(SURNAME_RESEARCH_TASK),
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.2,
+                ),
+            )
+            sources = []
+            for candidate in resp.candidates or []:
+                metadata = getattr(candidate, "grounding_metadata", None)
+                for chunk in getattr(metadata, "grounding_chunks", None) or []:
+                    web = getattr(chunk, "web", None)
+                    if web and web.uri and (web.uri, web.title or "") not in sources:
+                        sources.append((web.uri, web.title or ""))
+            return SurnameResearch(notes=(resp.text or "").strip(), sources=sources)
+
+        return await _retry(call, "поиск о фамилии")
+
+    @staticmethod
+    def _sources_payload(sources: list[tuple[str, str]]) -> list[dict]:
+        return [{"id": i, "title": title, "text": text} for i, (title, text) in enumerate(sources)]
+
+    async def surname_story(self, name: str, sources: list[tuple[str, str]]) -> SurnameStory:
+        """Шаг 2: пост только по текстам источников. sources — (название, полный текст) по номерам."""
+        payload = json.dumps({"person": name, "sources": self._sources_payload(sources)}, ensure_ascii=False)
+
+        async def call():
+            resp = await self.client.aio.models.generate_content(
+                model=self.evening_model,
+                contents=wrap_untrusted(payload, kind="Source texts about a surname"),
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction(SURNAME_TASK + "\n" + PARTY_GLOSSARY),
+                    response_mime_type="application/json",
+                    response_schema=SurnameStory,
+                    temperature=0.1,
+                ),
+            )
+            if not isinstance(resp.parsed, SurnameStory):
+                raise ValueError(f"неожиданный ответ Gemini (фамилия): {(resp.text or '')[:200]}")
+            return resp.parsed
+
+        story = await _retry(call, "происхождение фамилии")
+        story.sources = sorted({i for i in story.sources if 0 <= i < len(sources)})
+        if not story.origin.strip() or not story.sources:
+            story.skip = True  # без подтверждающего источника не публикуем
+        return story
+
+    async def surname_check(self, story: SurnameStory, sources: list[tuple[str, str]]) -> SurnameCheck:
+        """Шаг 3: независимая проверка — каждое утверждение поста должно быть в текстах источников."""
+        claims = "\n".join(filter(None, [
+            f"Фамилия: {story.surname_hebrew} ({story.surname_russian})",
+            story.origin,
+            f"Тип фамилии: {story.surname_type}" if story.surname_type else "",
+            *(f"Связанное слово: {w}" for w in story.same_root),
+        ]))
+        payload = json.dumps({"text": claims, "sources": self._sources_payload(sources)}, ensure_ascii=False)
+
+        async def call():
+            resp = await self.client.aio.models.generate_content(
+                model=self.evening_model,
+                contents=wrap_untrusted(payload, kind="Text to fact-check and its sources"),
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction(SURNAME_CHECK_TASK),
+                    response_mime_type="application/json",
+                    response_schema=SurnameCheck,
+                    temperature=0,
+                ),
+            )
+            if not isinstance(resp.parsed, SurnameCheck):
+                raise ValueError(f"неожиданный ответ Gemini (проверка фамилии): {(resp.text or '')[:200]}")
+            return resp.parsed
+
+        check = await _retry(call, "проверка фактов о фамилии")
+        if check.unsupported:
+            check.ok = False
+        return check
 
     async def teaser_check(self, post_text: str, teasers: dict[int, str]) -> TeaserCheck:
         """Анонс ли это, и какой из недавних анонсов этот пост выполняет (0 — никакой)."""

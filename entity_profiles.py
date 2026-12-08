@@ -1,13 +1,14 @@
 import asyncio
 import html
 import json
+import os
 import re
 import sqlite3
 import threading
 import time
 from dataclasses import asdict, dataclass
 from functools import lru_cache
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -55,9 +56,23 @@ KNOWN_PEOPLE = {
     "Q2386604": ("גפני", "משה גפני"),
     "Q3593944": ("סטרוק", "אורית סטרוק"),
     "Q723506": ("גלנט", "יואב גלנט"),
-    "Q487304": ("ישראל כ\"ץ", "השר כ\"ץ"),  # «כ"ץ» без имени может быть и Хаимом Кацем
+    "Q487304": ("ישראל כ\"ץ", "השר כ\"ץ"),  # «כ"ץ» без имени может быть и Хаимом Кацем; кавычки при сравнении не важны
     "Q2420712": ("טיבי", "אחמד טיבי"),
+    # Рав Дов Ландо, лидер литовских харедим. Без этой записи «לנדו» находился как Папа Ландон (Q104798).
+    # Узи Ландау пишется иначе — לנדאו.
+    "Q6637865": ("לנדו", "הרב לנדו", "מרן הרב לנדו", "דב לנדו", "דוב לנדו", "הרב דב לנדו", "הרב דוב לנדו"),
+    # Рав Моше Гилель Гирш (второй лидер литовцев). «הירש» без «הרב» — слишком распространённая фамилия.
+    "Q6621930": ("הרב הירש", "מרן הרב הירש", "משה הלל הירש", "הרב משה הלל הירש"),
+    "Q2566141": ("האדמו\"ר מגור", "יעקב אריה אלתר", "הרבי מגור"),
+    "Q6940081": ("טרופר", "חילי טרופר"),
+    "Q1391548": ("פרוש", "מאיר פרוש", "השר פרוש"),  # в нынешнем Кнессете «פרוש» — Меир Поруш
+    "Q141911313": ("שטארק", "אליקים שטארק"),
+    "Q60951122": ("מתן כהנא",),  # «כהנא» без имени может быть Меиром Кахане
+    "Q3594005": ("רוזין", "מיכל רוזין"),
 }
+
+# Персоны, родившиеся раньше, — исторические (папы, цари и т.п.): в постах о политике это всегда ошибка поиска.
+MIN_BIRTH_YEAR = 1850
 
 CACHE_TTL_DAYS = 30  # найденная справка
 CACHE_MISS_TTL_DAYS = 7  # «не найдено» — перепроверяем чаще: в Wikidata могут появиться данные
@@ -149,6 +164,9 @@ class EntityProfileSource:
     @lru_cache(maxsize=256)
     def _lookup(self, name: str, kind: str) -> EntityProfile | None:
         known = self.known_qid(name) if kind == "person" else None
+        if kind == "person" and not known and len(self._normalize(name).split()) < 2:
+            # Одна фамилия неоднозначна (לנדו → Папа Ландон): ищем только полное имя или известных из KNOWN_PEOPLE.
+            return None
         candidates = {known} if known else self._search(name)
         if not candidates:
             return None
@@ -228,12 +246,12 @@ class EntityProfileSource:
             license_html = html.escape(license_name)
             if self._is_creative_commons_url(license_url):
                 license_html = f'<a href="{html.escape(license_url, quote=True)}">{license_html}</a>'
-            attribution = f"Лицензия: {license_html}"
+            attribution = f"Лицензия: {license_html}"  # license_html уже экранирован и может быть ссылкой
             if credit:
-                attribution += f"; автор: {credit}"
+                attribution += f"; автор: {html.escape(credit)}"
             lines.append(
                 f'<a href="{html.escape(photo_page_url, quote=True)}">Фото: Wikimedia Commons</a> '
-                f"({html.escape(attribution)})"
+                f"({attribution})"
             )
         return EntityProfile(
             qid=qid,
@@ -247,6 +265,24 @@ class EntityProfileSource:
             photo_license_url=license_url,
             photo_credit=credit,
         )
+
+    def wikipedia_texts(self, qid: str, max_chars: int = 12000) -> dict[str, tuple[str, str]]:
+        """Тексты статей Википедии о записи (he/ru/en): язык -> (url статьи, текст без разметки)."""
+        item = self._get_items([qid], "sitelinks").get(qid, {})
+        texts = {}
+        for lang in ("he", "ru", "en"):
+            title = item.get("sitelinks", {}).get(f"{lang}wiki", {}).get("title")
+            if not title:
+                continue
+            payload = self._api_json(f"{lang}.wikipedia.org", {
+                "action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1, "titles": title,
+            })
+            for page in payload.get("query", {}).get("pages", {}).values():
+                text = (page.get("extract") or "").strip()
+                if text:
+                    url = f"https://{lang}.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
+                    texts[lang] = (url, text[:max_chars])
+        return texts
 
     def _search(self, name: str) -> set[str]:
         normalized = self._normalize(name)
@@ -281,7 +317,8 @@ class EntityProfileSource:
         instance_ids = self._claim_ids(claims, "P31", require_reference=False)
         is_person = "Q5" in instance_ids
         if kind == "person":
-            return is_person
+            birth_year = self._birth_year(claims)
+            return is_person and (birth_year is None or birth_year >= MIN_BIRTH_YEAR)
         if is_person:
             return False
         type_text = " ".join(
@@ -342,6 +379,18 @@ class EntityProfileSource:
                 values.append(qid)
         return values
 
+    @staticmethod
+    def _birth_year(claims: dict) -> int | None:
+        """Самый ранний год рождения (P569); None, если не указан."""
+        years = []
+        for statement in claims.get("P569", []):
+            snak = statement.get("mainsnak", {})
+            value = snak.get("datavalue", {}).get("value", {}) if snak.get("snaktype") == "value" else {}
+            match = re.match(r"([+-]\d+)-", value.get("time", "") if isinstance(value, dict) else "")
+            if match:
+                years.append(int(match.group(1)))
+        return min(years) if years else None
+
     def _claim_labels(self, claims: dict, prop: str, labels: dict) -> list[str]:
         return [
             self._localized(labels.get(qid, {}).get("labels", {})) or qid
@@ -370,6 +419,8 @@ class EntityProfileSource:
 
     @staticmethod
     def _normalize(value: str) -> str:
+        # Кавычки внутри слова убираем без пробела: כ"ץ = כ״ץ = כץ, האדמו"ר = האדמור.
+        value = re.sub(r"[\"'׳״`’‘”“]", "", value)
         return re.sub(r"\s+", " ", re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)).strip().casefold()
 
     @staticmethod
@@ -414,7 +465,7 @@ class EntityProfileSource:
         for attempt in range(3):
             request = Request(
                 url,
-                headers={"User-Agent": "TelegramTranslator/1.0 (Wikimedia public data lookup)"},
+                headers={"User-Agent": user_agent()},
             )
             try:
                 with urlopen(request, timeout=20) as response:
@@ -434,10 +485,17 @@ class EntityProfileSource:
         return json.loads(data)
 
 
+def user_agent() -> str:
+    """User-Agent по правилам Wikimedia: имя бота и публичный контакт (ссылка на канал из TARGET_LINK)."""
+    contact = os.environ.get("TARGET_LINK", "").strip()
+    details = f"{contact}; public figures lookup" if contact else "public figures lookup"
+    return f"AmitSegalRuTranslator/1.0 ({details})"
+
+
 def download_photo(url: str) -> tuple[bytes, str]:
     if not EntityProfileSource._is_commons_upload_url(url):
         raise ValueError("Photo URL is not a Wikimedia Commons upload URL")
-    request = Request(url, headers={"User-Agent": "TelegramTranslator/1.0"})
+    request = Request(url, headers={"User-Agent": user_agent()})
     with urlopen(request, timeout=25) as response:
         content_type = response.headers.get_content_type()
         data = response.read(8 * 1024 * 1024 + 1)
