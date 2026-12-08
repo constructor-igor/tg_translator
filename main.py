@@ -111,6 +111,11 @@ def as_id(value: str):
     return int(value) if re.fullmatch(r"-?\d+", value.strip()) else value.strip()
 
 
+def video_summary_html(summary: str) -> str:
+    """Пересказ видео (обычный текст от Gemini) отдельным сообщением-ответом на видео."""
+    return f"🎬 <b>О чём видео:</b>\n{htmlmod.escape(summary.strip())}"
+
+
 def with_image_texts(post_text: str, image_texts: list[str]) -> str:
     """Добавляет к посту перевод текста с картинок отдельным блоком-цитатой."""
     blocks = []
@@ -651,7 +656,13 @@ class Translator:
             log.exception("Субтитры для %s не получились", m.id)
             await self.notify(f"⚠️ Субтитры не получились, видео опубликовано без них: "
                               f"{self.original_link(m.id)}\n{e!s:.500}")
-            return path, True, ""
+            # Без субтитров пересказ — единственный способ понять, что говорят в видео.
+            try:
+                summary = await self.summarize_video(path, workdir, m, post_text)
+            except Exception:
+                log.exception("Пересказ видео %s не получился", m.id)
+                summary = ""
+            return path, True, summary
 
     async def summarize_video(self, path: Path, workdir: Path, m, post_text: str = "") -> str:
         audio = workdir / f"{m.id}.mp3"
@@ -692,14 +703,17 @@ class Translator:
                 for s in segments
             ], m.file.duration)
             log.info("Видео %s уже на русском", m.id)
-            summary = await self.gemini.summarize_video(russian_segments, post_text)
-            return path, summary[:VIDEO_SUMMARY_TEXT_LIMIT].rstrip()
         else:
             russian_segments = await self.gemini.translate_subtitles(segments)
             russian_segments = clean_segments(russian_segments, m.file.duration)
 
-        summary = await self.gemini.summarize_video(russian_segments, post_text)
-        summary = summary[:VIDEO_SUMMARY_TEXT_LIMIT].rstrip()
+        # Речь понятна из субтитров (или видео на русском): пересказ нужен, только если у поста нет текста.
+        summary = ""
+        if not post_text.strip():
+            summary = await self.gemini.summarize_video(russian_segments, post_text)
+            summary = summary[:VIDEO_SUMMARY_TEXT_LIMIT].rstrip()
+        if (tr.language or "").lower() == "ru":
+            return path, summary
         srt = workdir / f"{m.id}_ru.srt"
         srt.write_text(to_srt(russian_segments), encoding="utf-8")
         log.info("Вшиваю субтитры в %s (%d реплик, язык %s)...", m.id, len(russian_segments), tr.language)
@@ -765,7 +779,7 @@ class Translator:
                 await self.send_text(post_text, post_text, None, reply_to=sent.id)
             for _, is_vid, summary in prepared:
                 if is_vid and summary:
-                    await self.client.send_message(self.target, summary)
+                    await self.send_signed(video_summary_html(summary), TAGS["translation"], reply_to=sent.id)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
         await self.publish_entity_posts(msgs, src_html)
