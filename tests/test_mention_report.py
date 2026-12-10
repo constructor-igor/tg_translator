@@ -50,13 +50,13 @@ class MentionReportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(main.tone_mark(None), "")
 
     def test_report_format(self):
-        html = main.format_mention_report("Кого упоминал Амит Сегаль 07.12.2026", [
+        html = main.format_mention_report("Кто упоминался в канале Амита Сегаля 07.12.2026", [
             ("Гади Айзенкот", 8, 50.0),
             ("Давид Зини", 1, 40.0),
             ("Без <оценки>", 2, None),
         ])
         self.assertEqual(html.split("\n"), [
-            "📊 <b>Кого упоминал Амит Сегаль 07.12.2026</b>",
+            "📊 <b>Кто упоминался в канале Амита Сегаля 07.12.2026</b>",
             "",
             "1. <b>Гади Айзенкот</b> — 8 упоминаний · 🟡5",
             "2. <b>Давид Зини</b> — 1 упоминание · 🟡4",

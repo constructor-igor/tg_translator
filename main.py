@@ -1224,7 +1224,7 @@ async def report_scheduler(translator: Translator):
                 try:
                     await translator.publish_mention_report(
                         daily_start, daily_end,
-                        f"Кого упоминал Амит Сегаль {daily_start:%d.%m.%Y}")
+                        f"Кто упоминался в канале Амита Сегаля {daily_start:%d.%m.%Y}")
                 except Exception as e:
                     log.exception("Не удалось отправить ежедневную статистику за %s", period_key)
                     await translator.notify(f"⚠️ Не удалось отправить ежедневную статистику за "
@@ -1238,7 +1238,7 @@ async def report_scheduler(translator: Translator):
             period_key = weekly_end.strftime("%Y-%m-%dT%H:%M%z")
             if not translator.store.report_sent("weekly", period_key):
                 try:
-                    title = f"Кого упоминал Амит Сегаль за неделю {weekly_start:%d.%m} — {weekly_end:%d.%m.%Y}"
+                    title = f"Кто упоминался в канале Амита Сегаля за неделю {weekly_start:%d.%m} — {weekly_end:%d.%m.%Y}"
                     await translator.publish_mention_report(weekly_start, weekly_end, title)
                 except Exception as e:
                     log.exception("Не удалось отправить еженедельную статистику за %s", period_key)
