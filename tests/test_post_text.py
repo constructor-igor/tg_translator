@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telethon.tl import types as tl_types
+
 with patch.dict(os.environ, {
     "TG_API_ID": "1",
     "TG_API_HASH": "test",
@@ -120,6 +122,52 @@ class PostTextTests(unittest.IsolatedAsyncioTestCase):
         await translator.process([self.message(12, long_text)])
         translator.gemini.teaser_check.assert_not_awaited()
 
+    async def test_empty_source_without_media_is_not_published(self):
+        translator = self.make_translator("")
+
+        with self.assertRaisesRegex(RuntimeError, "не содержит текста и медиа"):
+            await translator.process([self.message(13, "")])
+
+        translator.gemini.translate_html.assert_not_awaited()
+        translator.client.send_message.assert_not_awaited()
+
+    async def test_rich_message_list_is_extracted_and_translated(self):
+        translator = self.make_translator("Перевод списка.")
+        message = self.message(14, "")
+        message.rich_message = tl_types.RichMessage(
+            blocks=[
+                tl_types.PageBlockParagraph(tl_types.TextPlain("הממשלה אישרה.")),
+                tl_types.PageBlockParagraph(tl_types.TextEmpty()),
+                tl_types.PageBlockParagraph(tl_types.TextPlain("הרכב ועדת השרים:")),
+                tl_types.PageBlockList([
+                    tl_types.PageListItemText(tl_types.TextPlain(f"שר {index}"))
+                    for index in range(5)
+                ]),
+            ],
+            photos=[],
+            documents=[],
+        )
+
+        await translator.process([message])
+
+        source = translator.gemini.translate_html.await_args.args[0]
+        self.assertEqual(
+            source,
+            "הממשלה אישרה.\n\nהרכב ועדת השרים:\n\n"
+            "• שר 0\n• שר 1\n• שר 2\n• שר 3\n• שר 4",
+        )
+        published = translator.client.send_message.await_args.args[1]
+        self.assertIn("Перевод списка.", published)
+        self.assertNotIn("הממשלה אישרה", published)
+
+    async def test_empty_translation_is_not_published(self):
+        translator = self.make_translator("")
+
+        with self.assertRaisesRegex(RuntimeError, "пустой перевод"):
+            await translator.process([self.message(15, "הודעה חשובה.")])
+
+        translator.client.send_message.assert_not_awaited()
+
     async def publish_text(self, source, translated):
         translator = self.make_translator(translated)
         message = SimpleNamespace(id=1, text=source, media=None, web_preview=False,
@@ -130,6 +178,8 @@ class PostTextTests(unittest.IsolatedAsyncioTestCase):
     def test_short_hebrew_post_has_at_most_four_sentences(self):
         self.assertTrue(main.is_short_hebrew_post("אחד. שניים? שלושה! ארבעה."))
         self.assertFalse(main.is_short_hebrew_post("אחד. שניים. שלושה. ארבעה. חמישה."))
+        self.assertFalse(main.is_short_hebrew_post(
+            "כותרת:\n• פריט ראשון\n• פריט שני\n• פריט שלישי\n• פריט רביעי\n• פריט חמישי"))
         self.assertFalse(main.is_short_hebrew_post("One. Two. Three. Four."))
 
     async def test_short_hebrew_post_publishes_original_and_translation(self):

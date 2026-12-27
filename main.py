@@ -29,7 +29,7 @@ from telethon.tl.types import MessageMediaWebPage
 
 from entity_profiles import EntityProfile, EntityProfileSource, download_photo
 import video
-from gemini_ai import EntityMention, Gemini, Segment, TeaserCheck, clean_segments, to_srt
+from gemini_ai import WORD_REPEAT_DAYS, EntityMention, Gemini, Segment, TeaserCheck, clean_segments, to_srt
 
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")           # свои секреты (необязательно)
@@ -77,6 +77,9 @@ REPORT_TOP_LIMIT = 10
 REPORT_HOUR = 10  # дневная (кроме субботы) и недельная (воскресенье) статистика
 EVENING_POST_HOUR = int(env("EVENING_POST_HOUR", "22"))
 EVENING_MIN_POSTS = 5  # если за день постов меньше, вечерние посты не публикуются
+# Карточки упомянутых персон/организаций — комментарием к переведённому посту. Включать (=1), только когда
+# у канала есть группа обсуждений; если комментарий не получился, карточка выходит отдельным постом.
+ENTITY_CARDS_AS_COMMENTS = env("ENTITY_CARDS_AS_COMMENTS", "0") not in ("0", "false", "no", "")
 
 TMP = BASE / "tmp"
 TMP.mkdir(exist_ok=True)
@@ -106,7 +109,67 @@ def is_short_hebrew_post(html_text: str) -> bool:
     if not re.search(r"[\u05D0-\u05EA\u05F0-\u05F2]", plain):
         return False
     endings = re.findall(r"[.!?…׃][\"'”’»)\]]*(?=\s|$)", plain)
-    return max(len(endings), 1) <= 4
+    list_items = len(re.findall(r"(?m)^\s*•\s+", plain))
+    return max(len(endings), list_items, 1) <= 4
+
+
+def rich_text_html(text) -> str:
+    kind = type(text).__name__
+    if kind == "TextEmpty":
+        return ""
+    if kind == "TextConcat":
+        return "".join(rich_text_html(part) for part in text.texts)
+
+    value = getattr(text, "text", None)
+    if value is None:
+        raise ValueError(f"Неподдерживаемый тип RichText: {kind}")
+    inner = htmlmod.escape(value) if isinstance(value, str) else rich_text_html(value)
+    tags = {
+        "TextBold": "b",
+        "TextItalic": "i",
+        "TextUnderline": "u",
+        "TextStrike": "s",
+        "TextFixed": "code",
+    }
+    if kind in tags:
+        tag = tags[kind]
+        return f"<{tag}>{inner}</{tag}>"
+    if kind == "TextUrl":
+        url = getattr(text, "url", "")
+        if url.startswith(("http://", "https://")):
+            return f'<a href="{htmlmod.escape(url, quote=True)}">{inner}</a>'
+    return inner
+
+
+def rich_message_html(rich_message) -> str:
+    blocks = []
+    for block in rich_message.blocks:
+        if type(block).__name__ == "PageBlockList":
+            items = []
+            for item in block.items:
+                item_text = getattr(item, "text", None)
+                if item_text is None:
+                    raise ValueError(f"Неподдерживаемый элемент RichMessage: {type(item).__name__}")
+                rendered = rich_text_html(item_text)
+                if rendered.strip():
+                    items.append(f"• {rendered}")
+            content = "\n".join(items)
+        else:
+            block_text = getattr(block, "text", None)
+            if block_text is None:
+                raise ValueError(f"Неподдерживаемый блок RichMessage: {type(block).__name__}")
+            content = rich_text_html(block_text)
+        if content.strip():
+            blocks.append(content)
+    return "\n\n".join(blocks)
+
+
+def message_text_html(message) -> str:
+    text = message.text or ""
+    if text.strip():
+        return text
+    rich_message = getattr(message, "rich_message", None)
+    return rich_message_html(rich_message) if rich_message else text
 
 
 def as_id(value: str):
@@ -205,6 +268,23 @@ def fetch_source_text(url: str, max_chars: int = 20000) -> tuple[str, str] | Non
     return (final, text[:max_chars]) if len(text) > 300 else None
 
 
+WEB_PROFILE_KIND = "web_person"  # ключ кэша справок из интернета (люди без записи в Wikidata)
+WEB_PROFILE_MAX_SOURCES = 6
+
+
+def format_web_person_card(card, sources: list[tuple[str, str]]) -> str:
+    """Карточка человека по найденным в интернете источникам. sources — (url, название) по номерам."""
+    e = htmlmod.escape
+    lines = [f"<b>{e(card.name_russian.strip())}</b>", e(card.role.strip())]
+    facts = [f.strip() for f in card.facts if f.strip()][:3]
+    if facts:
+        lines += [""] + [f"• {e(fact)}" for fact in facts]
+    links = [f'<a href="{e(sources[i][0], quote=True)}">{e(sources[i][1])}</a>' for i in card.sources]
+    lines += ["", "<b>Источники:</b> " + ", ".join(links),
+              "<i>Справка по данным из интернета, собрана ИИ — в Wikidata записи нет.</i>"]
+    return "\n".join(lines)
+
+
 def format_surname_post(name: str, story, sources: list[tuple[str | None, str]] = ()) -> str:
     """sources — список (url или None, название) по номерам, на которые ссылается story.sources."""
     e = htmlmod.escape
@@ -215,6 +295,11 @@ def format_surname_post(name: str, story, sources: list[tuple[str | None, str]] 
     if surname:
         lines += [surname, ""]
     lines.append(e(story.origin))
+    if story.root.strip():
+        root_line = f"🧬 <b>Корень:</b> <b>{e(story.root.strip())}</b>"
+        if story.root_meaning.strip():
+            root_line += f" — «{e(story.root_meaning.strip())}»"
+        lines += ["", root_line]
     if story.surname_type:
         lines += ["", f"🌍 <b>Тип фамилии:</b> {e(story.surname_type)}"]
     same_root = [w.strip() for w in story.same_root if w.strip()]
@@ -582,7 +667,8 @@ class Translator:
         temporary_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary_path.replace(path)
 
-    async def publish_entity_posts(self, msgs: list, source_html: str):
+    async def publish_entity_posts(self, msgs: list, source_html: str, comment_to: int | None = None):
+        """comment_to — id переведённого поста в канале: карточки идут комментариями к нему."""
         if not source_html.strip():
             return
         first = msgs[0]
@@ -607,7 +693,9 @@ class Translator:
                     # Люди без записи — кандидаты в KNOWN_PEOPLE для еженедельного отчёта админу.
                     if mention.kind == "person" and LETTER_RE.search(mention.name):
                         self.store.record_unresolved(mention.name.strip(), first.id, message_date.timestamp())
-                    continue
+                        profile = await self.web_person_profile(mention)
+                    if profile is None:
+                        continue
                 if profile.qid in seen_ids:
                     continue
                 seen_ids.add(profile.qid)
@@ -647,7 +735,9 @@ class Translator:
                 profile_source = (
                     f'{profile.html}\n\n<a href="{source_link}">Упоминание в исходном посте</a>'
                 )
-                profile_html = await self.gemini.translate_html(profile_source)
+                # Справка из интернета уже написана по-русски.
+                profile_html = (profile_source if profile.qid.startswith("web-")
+                                else await self.gemini.translate_html(profile_source))
                 if not profile_html:
                     raise RuntimeError(f"Пустой текст карточки для {profile.qid}")
 
@@ -656,38 +746,16 @@ class Translator:
                 entity_tag = TAGS["person"] if profile.kind == "person" else TAGS["organization"]
                 self.archive_entity_post(
                     profile, mention, month, first.id, published_html, 1, positivity_index, "prepared")
-                if not photo_url:
-                    # Нет фото с разрешающей лицензией — публикуем карточку текстом.
-                    log.info("Карточка %r без фото: нет подходящего фото с разрешающей лицензией",
-                             mention.name)
-                    await self.send_signed(published_html, entity_tag)
-                    self.store.mark_entity_posted(profile.qid, month, first.id)
-                    self.archive_entity_post(
-                        profile, mention, month, first.id, published_html, 1, positivity_index, "published")
-                    continue
-
-                photo_data, suffix = await asyncio.to_thread(download_photo, photo_url)
-                with tempfile.NamedTemporaryFile(suffix=suffix, dir=TMP, delete=False) as image_file:
-                    image_file.write(photo_data)
-                    image_path = Path(image_file.name)
-
-                try:
-                    caption = self.signed(published_html, entity_tag)
-                    long_caption = tg_len(caption) > 1024
-                    if long_caption:
-                        display_name = await self.russian_name(profile.name)  # в Wikidata бывает только иврит
-                        caption = self.signed(
-                            f'<b>{htmlmod.escape(display_name)}</b>\n'
-                            f'<a href="{htmlmod.escape(profile.photo_page_url or profile.source_url, quote=True)}">'
-                            f"Фото: Wikimedia Commons</a> — {htmlmod.escape(profile.photo_license or '')}",
-                            entity_tag,
-                        )
-                    sent = await self.client.send_file(
-                        self.target, str(image_path), caption=caption, parse_mode="html")
-                    if long_caption:
-                        await self.send_text(published_html, published_html, None, reply_to=sent.id)
-                finally:
-                    image_path.unlink(missing_ok=True)
+                as_comment = bool(comment_to and ENTITY_CARDS_AS_COMMENTS and self.target != "me")
+                if as_comment:
+                    try:
+                        await self.send_entity_card(profile, published_html, entity_tag, comment_to)
+                    except Exception:
+                        log.exception("Карточка %r комментарием не вышла — публикую отдельным постом",
+                                      mention.name)
+                        as_comment = False
+                if not as_comment:
+                    await self.send_entity_card(profile, published_html, entity_tag)
 
                 self.store.mark_entity_posted(profile.qid, month, first.id)
                 self.archive_entity_post(
@@ -696,6 +764,81 @@ class Translator:
                 log.exception("Не удалось опубликовать карточку для %r", mention.name)
                 await self.notify(f"⚠️ Не удалось создать карточку для {mention.name}: "
                                   f"{self.original_link(first.id)}\n{e!s:.500}")
+
+    async def web_person_profile(self, mention: EntityMention) -> EntityProfile | None:
+        """Человек без записи в Wikidata: ищем в Google и пишем карточку только по скачанным источникам.
+        Одну фамилию не ищем — слишком много однофамильцев. Результат (и «не найдено») кэшируется."""
+        name = mention.name.strip()
+        if len(name.split()) < 2:
+            return None
+        found, profile = self.entity_profiles.cached(WEB_PROFILE_KIND, name)
+        if found:
+            return profile
+        try:
+            research = await self.gemini.person_research(name, mention.context)
+            sources: list[tuple[str, str]] = []
+            texts: list[tuple[str, str]] = []
+            for url, title in research.sources:
+                if len(sources) >= WEB_PROFILE_MAX_SOURCES:
+                    break
+                page = await asyncio.to_thread(fetch_source_text, url)
+                if page is None:
+                    continue
+                real_url, text = page
+                sources.append((real_url, title or urlsplit(real_url).hostname or "источник"))
+                texts.append((sources[-1][1], text))
+            card = await self.gemini.web_person_card(name, mention.context, texts) if texts else None
+        except Exception:
+            log.exception("Не удалось найти в интернете справку для %r", name)
+            return None  # ошибку не кэшируем — попробуем при следующем упоминании
+        profile = None
+        if card is not None and card.found:
+            profile = EntityProfile(
+                qid="web-" + EntityProfileSource._normalize(name).replace(" ", "_"), name=card.name_russian.strip(),
+                kind="person", html=format_web_person_card(card, sources), source_url=sources[card.sources[0]][0],
+                photo_url=None, photo_page_url=None, photo_license=None, photo_license_url=None, photo_credit="",
+            )
+            log.info("Справка для %r собрана по интернету (%d источн.)", name, len(card.sources))
+        else:
+            log.info("В интернете нет надёжной справки для %r", name)
+        self.entity_profiles.remember(WEB_PROFILE_KIND, name, profile)
+        return profile
+
+    async def send_entity_card(self, profile: EntityProfile, card_html: str, tag: str, comment_to=None):
+        """Карточка с фото (если есть фото со свободной лицензией) — постом в канал или комментарием.
+        В комментарии тег и подпись канала не нужны."""
+        signed = (lambda h: h) if comment_to else (lambda h: self.signed(h, tag))
+        extra = self.comment_kwargs(comment_to)
+        if not profile.photo_url:
+            # Нет фото с разрешающей лицензией — публикуем карточку текстом.
+            log.info("Карточка %r без фото: нет подходящего фото с разрешающей лицензией", profile.name)
+            await self.send_text(signed(card_html), card_html, None if comment_to else (self.tail(tag) or None),
+                                 comment_to=comment_to)
+            return
+
+        photo_data, suffix = await asyncio.to_thread(download_photo, profile.photo_url)
+        with tempfile.NamedTemporaryFile(suffix=suffix, dir=TMP, delete=False) as image_file:
+            image_file.write(photo_data)
+            image_path = Path(image_file.name)
+        try:
+            caption = signed(card_html)
+            long_caption = tg_len(caption) > 1024
+            if long_caption:
+                display_name = await self.russian_name(profile.name)  # в Wikidata бывает только иврит
+                caption = signed(
+                    f'<b>{htmlmod.escape(display_name)}</b>\n'
+                    f'<a href="{htmlmod.escape(profile.photo_page_url or profile.source_url, quote=True)}">'
+                    f"Фото: Wikimedia Commons</a> — {htmlmod.escape(profile.photo_license or '')}"
+                )
+            sent = await self.client.send_file(
+                self.target, str(image_path), caption=caption, parse_mode="html", **extra)
+            if long_caption:
+                if comment_to:
+                    await self.send_text(card_html, card_html, None, comment_to=comment_to)
+                else:
+                    await self.send_text(card_html, card_html, None, reply_to=sent.id)
+        finally:
+            image_path.unlink(missing_ok=True)
 
     async def retry_entity_post(self, message_id: int):
         messages = await self.client.get_messages(self.source, ids=[message_id])
@@ -820,6 +963,21 @@ class Translator:
             posts[m.id] = text
         return posts
 
+    @staticmethod
+    def used_words(day: str) -> list[tuple[str, str]]:
+        """(слово, корень) из архива слов дня за последние WORD_REPEAT_DAYS дней до day."""
+        since = (datetime.fromisoformat(day) - timedelta(days=WORD_REPEAT_DAYS)).date().isoformat()
+        used = []
+        for path in sorted(EVENING_DIR.glob("*_word.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                log.exception("Не удалось прочитать архив слова дня %s", path)
+                continue
+            if since <= record.get("date", "") < day:
+                used.append((record.get("hebrew_with_nikud", ""), record.get("root", "")))
+        return used
+
     def archive_evening_post(self, kind: str, day: str, data: dict, published_html: str):
         EVENING_DIR.mkdir(parents=True, exist_ok=True)
         record = {"type": kind, "date": day, "model": EVENING_MODEL, **data, "published_html": published_html}
@@ -836,7 +994,7 @@ class Translator:
 
         word_post_ids = set()
         try:
-            word = await self.gemini.word_of_day(posts)
+            word = await self.gemini.word_of_day(posts, self.used_words(day))
             word_post_ids.add(word.post_id)
             word_html = format_word_of_day(word, self.original_link(word.post_id))
             self.archive_evening_post("word", day, word.model_dump(), word_html)
@@ -963,12 +1121,17 @@ class Translator:
             self.last_source_ts = post_date  # для паузы перед «Откуда фамилия»
         log.info("Пост %s (%d сообщ.)", first.id, len(msgs))
 
-        src_html = next((m.text for m in msgs if m.text), "") or ""
+        src_html = next((text for m in msgs if (text := message_text_html(m)).strip()), "")
         if is_advertisement(src_html):
             log.info("Пост %s — реклама, не перевожу и не публикую", first.id)
             return
+        media_msgs = [m for m in msgs if m.media and not isinstance(m.media, MessageMediaWebPage)]
         self.archive_post(msgs, src_html)
+        if not src_html.strip() and not media_msgs:
+            raise RuntimeError(f"Пост {first.id} не содержит текста и медиа")
         translated = await self.gemini.translate_html(src_html) if src_html.strip() else ""
+        if src_html.strip() and not htmlmod.unescape(re.sub(r"<[^>]+>", "", translated or "")).strip():
+            raise RuntimeError(f"Gemini вернул пустой перевод для поста {first.id}")
         teaser = await self.check_teaser(first.id, src_html)
         open_teaser = self.open_teasers().get(teaser.fulfills_teaser_id)
         reply_to = open_teaser[0] if open_teaser else None
@@ -981,8 +1144,6 @@ class Translator:
         full = f"{post_text}\n\n{footer}" if post_text else footer
         self.archive_post(msgs, src_html, translated, full)
 
-        media_msgs = [m for m in msgs if m.media and not isinstance(m.media, MessageMediaWebPage)]
-
         if not media_msgs:
             try:
                 sent = await self.send_text(full, post_text, footer, link_preview=bool(first.web_preview),
@@ -994,7 +1155,7 @@ class Translator:
                 reply_to = None
                 sent = await self.send_text(full, post_text, footer, link_preview=bool(first.web_preview))
             self.after_publish(first, src_html, teaser, sent, reply_to)
-            await self.publish_entity_posts(msgs, src_html)
+            await self.publish_entity_posts(msgs, src_html, sent.id)
             return
 
         workdir = TMP / str(first.id)
@@ -1042,7 +1203,7 @@ class Translator:
                     await self.send_signed(video_summary_html(summary), TAGS["translation"], reply_to=sent.id)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
-        await self.publish_entity_posts(msgs, src_html)
+        await self.publish_entity_posts(msgs, src_html, sent.id)
 
     # ---------- анонсы ----------
     def open_teasers(self) -> dict[int, tuple[int, str]]:
@@ -1072,12 +1233,17 @@ class Translator:
             self.store.add_teaser(first.id, sent.id, text, ts)
             log.info("Пост %s — анонс, жду продолжения %d ч", first.id, TEASER_WINDOW_HOURS)
 
+    def comment_kwargs(self, comment_to) -> dict:
+        """Параметры отправки комментарием к посту канала от имени самого канала."""
+        return {"comment_to": comment_to, "send_as": self.target} if comment_to else {}
+
     async def send_text(self, full: str, translated: str, footer: str | None,
-                        link_preview: bool = False, reply_to=None):
+                        link_preview: bool = False, reply_to=None, comment_to=None):
         """Публикует текст (при необходимости частями); возвращает первое сообщение."""
+        extra = self.comment_kwargs(comment_to)
         if tg_len(full) <= 4096:
             return await self.client.send_message(self.target, full, parse_mode="html",
-                                                  link_preview=link_preview, reply_to=reply_to)
+                                                  link_preview=link_preview, reply_to=reply_to, **extra)
         # Слишком длинно: режем по абзацам без разметки.
         plain = htmlmod.unescape(re.sub(r"<[^>]+>", "", translated))
         chunks, cur = [], ""
@@ -1094,7 +1260,7 @@ class Translator:
             if last and footer:
                 text += f"\n\n{footer}"
             sent = await self.client.send_message(self.target, text, parse_mode="html",
-                                                  link_preview=False, reply_to=reply_to)
+                                                  link_preview=False, reply_to=reply_to, **extra)
             first_sent = first_sent or sent
         return first_sent
 

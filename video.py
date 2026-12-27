@@ -4,6 +4,10 @@ import os
 import re
 from pathlib import Path
 
+SRT_TIMING_RE = re.compile(
+    r"(?m)^\s*(\d+):(\d{2}):(\d{2}),(\d{3})\s*-->\s*"
+    r"(\d+):(\d{2}):(\d{2}),(\d{3})(?:\s+.*)?$")
+
 
 def ffmpeg_exe() -> str:
     custom = os.getenv("FFMPEG")
@@ -20,6 +24,24 @@ async def _run(*args: str, cwd: Path | None = None) -> str:
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg ошибка: {err.decode(errors='replace')[-800:]}")
     return out.decode(errors="replace") + err.decode(errors="replace")
+
+
+def subtitle_enable_expression(srt: Path) -> str:
+    content = srt.read_text(encoding="utf-8-sig")
+    intervals = []
+    for match in SRT_TIMING_RE.finditer(content):
+        values = [int(value) for value in match.groups()]
+        start = values[0] * 3600 + values[1] * 60 + values[2] + values[3] / 1000
+        end = values[4] * 3600 + values[5] * 60 + values[6] + values[7] / 1000
+        if end <= start:
+            raise ValueError(f"Некорректный интервал субтитров: {match.group(0)}")
+        if intervals and start <= intervals[-1][1]:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
+        else:
+            intervals.append((start, end))
+    if content.strip() and not intervals:
+        raise ValueError(f"Не удалось прочитать тайминги SRT: {srt}")
+    return "+".join(f"between(t\\,{start:.3f}\\,{end:.3f})" for start, end in intervals) or "0"
 
 
 async def extract_audio(video: Path, out_mp3: Path) -> bool:
@@ -45,16 +67,18 @@ async def video_size(video: Path) -> tuple[int, int]:
 
 
 async def burn(video: Path, srt: Path, output: Path, width: int = 0, height: int = 0) -> Path:
-    """Белый текст с чёрной обводкой внизу. Размер шрифта под вертикальное/горизонтальное видео."""
+    """Белые субтитры на полупрозрачной тёмной подложке. Размер шрифта под ориентацию видео."""
     if not (width and height):
         width, height = await video_size(video)
     font_size = 11 if height > width else 16  # libass масштабирует стили к холсту 384x288
     style = (f"FontName=Arial,FontSize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
              f"BackColour=&H80000000,BorderStyle=1,Outline=1.2,Shadow=0.6,Bold=1,Alignment=2,MarginV=28,"
              f"MarginL=12,MarginR=12,WrapStyle=0")
+    box = (f"drawbox=x=iw*0.02:y=ih*0.72:w=iw*0.96:h=ih*0.22:"
+           f"color=black@0.42:t=fill:enable='{subtitle_enable_expression(srt)}'")
     # относительное имя srt и cwd: фильтр subtitles не понимает пути Windows вида "C:\"
     await _run(ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(video.resolve()),
-               "-vf", f"subtitles={srt.name}:charenc=UTF-8:force_style='{style}'",
+               "-vf", f"{box},subtitles={srt.name}:charenc=UTF-8:force_style='{style}'",
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output.resolve()),
                cwd=srt.parent)

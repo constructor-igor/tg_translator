@@ -1,4 +1,4 @@
-telethon>=1.36
+telethon>=1.46.0
 cryptg
 hachoir
 google-genai>=1.0

@@ -90,6 +90,16 @@ class ProfileCacheTests(unittest.TestCase):
                 source._cached_lookup("איזנקוט", "person")
             self.assertEqual(source._cached_lookup("איזנקוט", "person"), PROFILE)
 
+    def test_known_person_overrides_wrong_cached_profile(self):
+        source = self.make_source()
+        singer = EntityProfile(**{**PROFILE.__dict__, "qid": "Q165911", "name": "Ашер"})
+        politician = EntityProfile(**{**PROFILE.__dict__, "qid": "Q2899261", "name": "Яаков Ашер"})
+        source._cache.put("person", source._normalize("אשר"), singer)
+        with patch.object(EntityProfileSource, "_lookup", return_value=politician) as lookup:
+            self.assertEqual(source._cached_lookup("אשר", "person"), politician)
+            self.assertEqual(source._cached_lookup("אשר", "person"), politician)  # исправленный кэш
+        lookup.assert_called_once()
+
     def test_known_people_by_surname(self):
         self.assertEqual(EntityProfileSource.known_qid("איזנקוט"), "Q796885")
         self.assertEqual(EntityProfileSource.known_qid("סמוטריץ׳"), "Q18759744")  # с гершем

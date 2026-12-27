@@ -147,3 +147,16 @@ class SurnameTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SurnameRootTests(unittest.TestCase):
+    def test_root_line_in_hebrew_letters(self):
+        story = SurnameStory(surname_hebrew="גולן", surname_russian="Голан", origin="Город <Башан>.",
+                             root="ג.ו.ל", root_meaning="ходить по кругу", sources=[0])
+        html = main.format_surname_post("Яир Голан", story, [("https://x.org", "x.org")])
+        self.assertIn("🧬 <b>Корень:</b> <b>ג.ו.ל</b> — «ходить по кругу»", html)
+        self.assertLess(html.index("Корень"), html.index("Источники"))
+
+    def test_no_root_line_without_root(self):
+        story = SurnameStory(surname_hebrew="גולן", origin="Слово.", sources=[0])
+        self.assertNotIn("Корень", main.format_surname_post("Яир Голан", story, [(None, "x")]))

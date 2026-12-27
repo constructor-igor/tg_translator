@@ -69,6 +69,8 @@ KNOWN_PEOPLE = {
     "Q141911313": ("שטארק", "אליקים שטארק"),
     "Q60951122": ("מתן כהנא",),  # «כהנא» без имени может быть Меиром Кахане
     "Q3594005": ("רוזין", "מיכל רוזין"),
+    # Яаков Ашер («Дегель ха-Тора»). Без этой записи «אשר» находился как певец Ашер (Q165911).
+    "Q2899261": ("אשר", "יעקב אשר", "ח\"כ אשר", "השר אשר"),
 }
 
 # Персоны, родившиеся раньше, — исторические (папы, цари и т.п.): в постах о политике это всегда ошибка поиска.
@@ -139,6 +141,14 @@ class EntityProfileSource:
     def __init__(self, cache_path=None):
         self._cache = ProfileCache(cache_path) if cache_path else None
 
+    def cached(self, kind: str, name: str):
+        """(True, справка или None), если есть свежая запись в кэше, иначе (False, None)."""
+        return self._cache.get(kind, self._normalize(name)) if self._cache else (False, None)
+
+    def remember(self, kind: str, name: str, profile: "EntityProfile | None"):
+        if self._cache is not None:
+            self._cache.put(kind, self._normalize(name), profile)
+
     async def lookup(self, mention: EntityMention) -> EntityProfile | None:
         return await asyncio.to_thread(self._cached_lookup, mention.name, mention.kind)
 
@@ -146,7 +156,9 @@ class EntityProfileSource:
         name_key = self._normalize(name)
         if self._cache is not None:
             found, profile = self._cache.get(kind, name_key)
-            if found:
+            known = self.known_qid(name) if kind == "person" else None
+            # Запись в KNOWN_PEOPLE важнее кэша: в кэше может лежать ошибка, найденная до её добавления.
+            if found and not (known and profile is not None and profile.qid != known):
                 return profile
         profile = self._lookup(name, kind)  # ошибки сети не кэшируются — пробуем в следующий раз
         if self._cache is not None:
