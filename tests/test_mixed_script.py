@@ -10,6 +10,10 @@ class MixedScriptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mixed_script_words("Ашер и Гольдקнопф утвердят назначение?"), ["Гольдקнопф"])
         self.assertEqual(mixed_script_words("Гольдкнопф (גולדקנופף) и Ашер"), [])
 
+    def test_detects_arabic_letter_inside_russian_name(self):
+        self.assertEqual(mixed_script_words("Амит Баخر приносит извинения"), ["Баخر"])
+        self.assertEqual(mixed_script_words("مرحبا"), [])
+
     async def test_translation_is_requested_again(self):
         generate_content = AsyncMock(side_effect=[
             SimpleNamespace(text="Ашер и Гольдקнопф утвердят назначение?"),
@@ -30,6 +34,21 @@ class MixedScriptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("מבצע עם כלביא", prompt)
         self.assertIn("Операция „Народ как лев“", prompt)
         self.assertIn("Эм калвиа", prompt)
+        self.assertIn("עמית בכר = Амит Бахар", prompt)
+
+    async def test_translation_retries_arabic_letter_inside_name(self):
+        generate_content = AsyncMock(side_effect=[
+            SimpleNamespace(text="Амит Баخر приносит извинения"),
+            SimpleNamespace(text="Амит Бахар приносит извинения"),
+        ])
+        gemini = Gemini.__new__(Gemini)
+        gemini.model = "test-model"
+        gemini.client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+
+        out = await gemini.translate_html("עמית בכר מתנצל")
+
+        self.assertEqual(out, "Амит Бахар приносит извинения")
+        self.assertEqual(generate_content.await_count, 2)
 
     async def test_empty_translation_is_retried(self):
         generate_content = AsyncMock(side_effect=[

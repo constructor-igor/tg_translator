@@ -37,7 +37,8 @@ PARTY_GLOSSARY = (
     "נתניהו = Нетаньяху; איזנקוט = Айзенкот; לפיד = Лапид; גנץ = Ганц; בנט = Беннет; ליברמן = Либерман; "
     "סמוטריץ' = Смотрич; בן גביר = Бен-Гвир; דרעי = Дери; גולדקנופף = Гольдкнопф; הרצוג = Герцог; "
     "לוין = Левин; כ\"ץ = Кац; אדלשטיין = Эдельштейн; גולן = Голан; סער = Саар; "
-    "בהרב-מיארה = Бахарав-Миара; פרוש = Поруш; גפני = Гафни; טרופר = Тропер; מלכיאלי = Малкиэли. Write Russian words only in Cyrillic letters."
+    "בהרב-מיארה = Бахарав-Миара; עמית בכר = Амит Бахар; פרוש = Поруш; גפני = Гафни; "
+    "טרופר = Тропер; מלכיאלי = Малкиэли. Write Russian words only in Cyrillic letters."
 )
 
 TRANSLATE_TASK = (
@@ -371,11 +372,13 @@ class WebPersonCard(BaseModel):
 
 
 MIXED_SCRIPT_RETRIES = 2
-MIXED_SCRIPT_RE = re.compile(r"\w*(?:[А-Яа-яЁё][\u05D0-\u05EA]|[\u05D0-\u05EA][А-Яа-яЁё])\w*")
+MIXED_SCRIPT_RE = re.compile(
+    r"\w*(?:[А-Яа-яЁё][\u05D0-\u05EA\u0620-\u064A]|[\u05D0-\u05EA\u0620-\u064A][А-Яа-яЁё])\w*"
+)
 
 
 def mixed_script_words(text: str) -> list[str]:
-    """Слова, где кириллица слеплена с еврейскими буквами — признак сбоя перевода."""
+    """Слова, где кириллица смешана с еврейскими или арабскими буквами."""
     return MIXED_SCRIPT_RE.findall(text)
 
 
@@ -704,7 +707,7 @@ class Gemini:
             bad = mixed_script_words(out)
             if not bad:
                 break
-            log.warning("В переводе слова со смесью кириллицы и иврита %s, повтор %d/%d",
+            log.warning("В переводе слова со смесью кириллицы и другого письма %s, повтор %d/%d",
                         bad, attempt + 1, MIXED_SCRIPT_RETRIES)
             out = await _retry(call, "перевод")
         if too_long(out, html):
